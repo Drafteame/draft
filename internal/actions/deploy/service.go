@@ -18,37 +18,62 @@ type DeployResult struct {
 }
 
 // DeployService deploys one or more services (by name or path) using the given env config.
-func DeployService(env EnvConfig, args []string) []DeployResult {
+// Each service is deployed with the tool its deploy.yml declares for the stage.
+func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 	results := make([]DeployResult, 0, len(args))
 
-	log.Info("Fetching AWS Account ID...")
-	accountID, err := aws.GetAccountID(env.Profile)
-	if err != nil {
-		err = fmt.Errorf("failed to get AWS account ID: %w", err)
-		for _, arg := range args {
-			results = append(results, DeployResult{Name: arg, Err: err})
-		}
-		return results
-	}
+	// The account ID is only needed by Serverless: fetch it on first use.
+	var accountID string
 
 	for _, arg := range args {
 		log.Infof("\n─── Deploying: %s ───", arg)
 
-		absPath, err := resolveService(arg)
+		svc, err := resolveService(arg, env.Stage())
 		if err != nil {
 			results = append(results, DeployResult{Name: arg, Err: err})
 			continue
 		}
 
-		err = deployServiceToDir(env, absPath, accountID)
+		if svc.Tool == toolDraftDeploy {
+			results = append(results, DeployResult{Name: arg, Err: deployDraftDeployService(env, svc, opts)})
+			continue
+		}
+
+		if accountID == "" {
+			log.Info("Fetching AWS Account ID...")
+			accountID, err = aws.GetAccountID(env.Profile)
+			if err != nil {
+				results = append(results, DeployResult{Name: arg, Err: fmt.Errorf("failed to get AWS account ID: %w", err)})
+				continue
+			}
+		}
+
+		err = deployServiceToDir(env, svc.Dir, accountID)
 		results = append(results, DeployResult{Name: arg, Err: err})
 	}
 
 	return results
 }
 
+func deployDraftDeployService(env EnvConfig, svc service, opts Options) error {
+	if err := rejectProd(env, svc); err != nil {
+		return err
+	}
+
+	skip, err := validateServiceDir(svc)
+	if err != nil {
+		return err
+	}
+	if skip {
+		log.Warnf("Skipping %s: .deployignore found", svc.Dir)
+		return nil
+	}
+
+	return dispatchWorkflow(env, svc, opts)
+}
+
 func deployServiceToDir(env EnvConfig, absPath, accountID string) error {
-	skip, err := validateServiceDir(absPath)
+	skip, err := validateServiceDir(service{Dir: absPath, Tool: toolServerless})
 	if err != nil {
 		return err
 	}
@@ -82,15 +107,20 @@ func deployServiceToDir(env EnvConfig, absPath, accountID string) error {
 	return nil
 }
 
-// validateServiceDir checks whether a directory is eligible for deployment.
-// Returns (true, nil) if the directory should be skipped (.deployignore present),
-// (false, err) if serverless.yml is missing, or (false, nil) if ready to deploy.
-func validateServiceDir(absPath string) (skip bool, err error) {
-	if files.Exists(filepath.Join(absPath, ".deployignore")) {
+// validateServiceDir checks whether a service is eligible for deployment.
+// Returns (true, nil) if it should be skipped (.deployignore present),
+// (false, err) if its config file (serverless.yml or service.pkl) is missing,
+// or (false, nil) if ready to deploy.
+func validateServiceDir(svc service) (skip bool, err error) {
+	if files.Exists(filepath.Join(svc.Dir, ".deployignore")) {
 		return true, nil
 	}
-	if !files.Exists(filepath.Join(absPath, "serverless.yml")) {
-		return false, fmt.Errorf("serverless.yml not found in %s", absPath)
+	file := serverlessFile
+	if svc.Tool == toolDraftDeploy {
+		file = pklServiceFile
+	}
+	if !files.Exists(filepath.Join(svc.Dir, file)) {
+		return false, fmt.Errorf("%s not found in %s", file, svc.Dir)
 	}
 	return false, nil
 }

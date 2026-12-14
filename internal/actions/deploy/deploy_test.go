@@ -1,0 +1,422 @@
+package deploy
+
+import (
+	"errors"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeployTypeOf(t *testing.T) {
+	const mapping = "deploy:\n  type:\n    dev: draft-deploy\n    feature: serverless-go\n    prod: serverless-go\n"
+	tests := []struct {
+		name    string
+		file    *string // nil: no deploy.yml
+		stage   string
+		want    string
+		wantErr bool
+	}{
+		{name: "string", file: ptr("deploy:\n  type: serverless-go\n"), stage: "dev", want: "serverless-go"},
+		{name: "string draft-deploy applies to every stage", file: ptr("deploy:\n  type: draft-deploy\n"), stage: "prod", want: "draft-deploy"},
+		{name: "map dev", file: ptr(mapping), stage: "dev", want: "draft-deploy"},
+		{name: "map feature", file: ptr(mapping), stage: "feature", want: "serverless-go"},
+		{name: "map stage missing", file: ptr("deploy:\n  type:\n    dev: draft-deploy\n"), stage: "prod", want: ""},
+		{name: "absent file", file: nil, stage: "dev", want: ""},
+		{name: "absent deploy.type", file: ptr("deploy:\n  envs:\n    A: b\n"), stage: "dev", want: ""},
+		{name: "empty value", file: ptr("deploy:\n  type: \"\"\n"), stage: "dev", want: ""},
+		{name: "null value", file: ptr("deploy:\n  type:\n"), stage: "dev", want: ""},
+		{name: "unparseable", file: ptr("deploy: [\n"), stage: "dev", wantErr: true},
+		{name: "map entry not a string", file: ptr("deploy:\n  type:\n    dev: [a]\n"), stage: "dev", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.file != nil {
+				writeFile(t, filepath.Join(dir, "deploy.yml"), *tt.file)
+			}
+			got, err := deployTypeOf(dir, tt.stage)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func TestToolForType(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want tool
+	}{{"", toolServerless}, {"serverless-go", toolServerless}, {"draft-deploy", toolDraftDeploy}} {
+		got, err := toolForType("/svc", "dev", tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("toolForType(%q) = %v, %v; want %v", tc.in, got, err, tc.want)
+		}
+	}
+
+	_, err := toolForType("/svc", "dev", "ecs-go")
+	if err == nil || !strings.Contains(err.Error(), `"ecs-go"`) || !strings.Contains(err.Error(), "supported") {
+		t.Fatalf("unknown type must be a clear error, got %v", err)
+	}
+}
+
+func TestResolveServiceByPath(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type:\n    dev: draft-deploy\n")
+	writeFile(t, filepath.Join(dir, "service.pkl"), "amends \"x\"\nname = \"usertracking\"\n")
+
+	svc, err := resolveService(dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.Tool != toolDraftDeploy || svc.Name != "usertracking" || svc.Dir != dir {
+		t.Fatalf("unexpected service %+v", svc)
+	}
+
+	svc, err = resolveService(dir, "feature")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.Tool != toolServerless {
+		t.Fatalf("stage missing in map must be Serverless, got %+v", svc)
+	}
+
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: nope\n")
+	if _, err := resolveService(dir, "dev"); err == nil {
+		t.Fatal("unknown type must fail")
+	}
+}
+
+func TestFindServiceByNameSlsAndPkl(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "services/sls/serverless.yml"), "service: alpha\n")
+	writeFile(t, filepath.Join(root, "services/pkl/service.pkl"), "amends \"x\"\nname = \"beta\"\n")
+	// Nested name inside a function must not count; worktrees are skipped.
+	writeFile(t, filepath.Join(root, "services/nested/service.pkl"), "funcs {\n  name = \"beta\"\n}\n")
+	writeFile(t, filepath.Join(root, ".worktrees/x/services/pkl/service.pkl"), "name = \"beta\"\n")
+
+	got, err := findServiceByName(root, "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []serviceMatch{{Dir: filepath.Join(root, "services/pkl"), Tool: toolDraftDeploy}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+
+	got, err = findServiceByName(root, "alpha")
+	if err != nil || len(got) != 1 || got[0].Tool != toolServerless {
+		t.Fatalf("serverless.yml lookup failed: %+v %v", got, err)
+	}
+}
+
+func TestPickMatchDeployYmlDecides(t *testing.T) {
+	root := t.TempDir()
+	sls := filepath.Join(root, "services/old")
+	pkl := filepath.Join(root, "services/new")
+	writeFile(t, filepath.Join(sls, "deploy.yml"), "deploy:\n  type: serverless-go\n")
+	writeFile(t, filepath.Join(pkl, "deploy.yml"), "deploy:\n  type: draft-deploy\n")
+	matches := []serviceMatch{{Dir: sls, Tool: toolServerless}, {Dir: pkl, Tool: toolDraftDeploy}}
+
+	// Both agree with their own deploy.yml: genuinely ambiguous.
+	if _, err := pickMatch("svc", "dev", matches); err == nil {
+		t.Fatal("two agreeing matches must be ambiguous")
+	}
+
+	// Same name, same dir with both files: deploy.yml picks.
+	both := t.TempDir()
+	writeFile(t, filepath.Join(both, "deploy.yml"), "deploy:\n  type:\n    dev: draft-deploy\n    prod: serverless-go\n")
+	dup := []serviceMatch{{Dir: both, Tool: toolServerless}, {Dir: both, Tool: toolDraftDeploy}}
+	got, err := pickMatch("svc", "dev", dup)
+	if err != nil || got.Tool != toolDraftDeploy {
+		t.Fatalf("dev must pick draft-deploy, got %+v %v", got, err)
+	}
+	got, err = pickMatch("svc", "prod", dup)
+	if err != nil || got.Tool != toolServerless {
+		t.Fatalf("prod must pick serverless, got %+v %v", got, err)
+	}
+
+	if _, err := pickMatch("svc", "dev", nil); err == nil {
+		t.Fatal("no match must fail")
+	}
+}
+
+func TestRejectProd(t *testing.T) {
+	err := rejectProd(ProdEnv, service{Name: "usertracking", Tool: toolDraftDeploy})
+	if err == nil || !strings.Contains(err.Error(), "only by CI") || !strings.Contains(err.Error(), "progressive") {
+		t.Fatalf("prod draft-deploy must be rejected with the CI message, got %v", err)
+	}
+	if err := rejectProd(ProdEnv, service{Tool: toolServerless}); err != nil {
+		t.Fatalf("prod Serverless must be unchanged, got %v", err)
+	}
+	if err := rejectProd(DevEnv, service{Tool: toolDraftDeploy}); err != nil {
+		t.Fatalf("dev draft-deploy must be allowed, got %v", err)
+	}
+}
+
+func TestWorkflowArgs(t *testing.T) {
+	got := workflowArgs("dev", "feat/live", "usertracking")
+	want := []string{
+		"workflow", "run", "deploy_manual_all.yml", "--repo", "Drafteame/api", "--ref", "main",
+		"-f", "stage=dev", "-f", "version=feat/live", "-f", "service=usertracking",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	for _, a := range got {
+		if strings.HasPrefix(a, "groups=") {
+			t.Fatal("the dispatch must not send groups")
+		}
+	}
+}
+
+// fakeEnv replaces the command seams. Every command is recorded as "name arg arg"; answers maps a prefix of that line to
+// its stdout (the longest prefix wins) and fail maps a prefix to an error.
+type fakeEnv struct {
+	calls   []string
+	streams []string
+	answers map[string]string
+	fail    map[string]error
+	stream  func() error
+	sleeps  int
+}
+
+const (
+	okSHA     = "1111111111111111111111111111111111111111"
+	otherSHA  = "2222222222222222222222222222222222222222"
+	runURL    = "https://github.com/Drafteame/api/actions/runs/987654"
+	dispatch  = "gh workflow run deploy_manual_all.yml --repo Drafteame/api --ref main -f stage=dev -f version=feat/live -f service=usertracking"
+	gitPrefix = "git -C "
+)
+
+func newFakeEnv(t *testing.T) *fakeEnv {
+	t.Helper()
+	f := &fakeEnv{answers: map[string]string{}, fail: map[string]error{}}
+	origRun, origStream, origSleep, origNow := runCmd, streamCmd, sleep, now
+	t.Cleanup(func() { runCmd, streamCmd, sleep, now = origRun, origStream, origSleep, origNow })
+
+	runCmd = func(name string, args ...string) (string, error) {
+		line := name + " " + strings.Join(args, " ")
+		f.calls = append(f.calls, line)
+		best, out := -1, ""
+		for prefix, ans := range f.answers {
+			if strings.Contains(line, prefix) && len(prefix) > best {
+				best, out = len(prefix), ans
+			}
+		}
+		for prefix, err := range f.fail {
+			if strings.Contains(line, prefix) {
+				return "", err
+			}
+		}
+		return out, nil
+	}
+	streamCmd = func(name string, args ...string) error {
+		f.streams = append(f.streams, name+" "+strings.Join(args, " "))
+		if f.stream != nil {
+			return f.stream()
+		}
+		return nil
+	}
+	sleep = func(time.Duration) { f.sleeps++ }
+	now = func() time.Time { return time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC) }
+
+	// A clean, pushed branch of the api repository, and a dispatch that prints the run.
+	f.answers["remote get-url origin"] = "git@github.com:Drafteame/api.git\n"
+	f.answers["rev-parse --abbrev-ref HEAD"] = "feat/live\n"
+	f.answers["status --porcelain"] = ""
+	f.answers["rev-parse HEAD"] = okSHA + "\n"
+	f.answers["ls-remote"] = okSHA + "\trefs/heads/feat/live\n"
+	f.answers["gh workflow run"] = "Created workflow_dispatch event\n" + runURL + "\n"
+	return f
+}
+
+func (f *fakeEnv) dispatched() []string {
+	var out []string
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "gh workflow run") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func draftDeployDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: draft-deploy\n  envs:\n    SERVICE_NAME: usertracking\n  groups:\n    - usertracking\n")
+	// The name in service.pkl is not the one the workflow selects by.
+	writeFile(t, filepath.Join(dir, "service.pkl"), "name = \"usertracking-pkl\"\n")
+	return dir
+}
+
+func TestDeployServiceDispatchesTheWorkflow(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := draftDeployDir(t)
+
+	res := DeployService(DevEnv, []string{dir}, Options{})
+	if len(res) != 1 || res[0].Err != nil {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	if got := f.dispatched(); !reflect.DeepEqual(got, []string{dispatch}) {
+		t.Fatalf("dispatch = %v, want exactly %q", got, dispatch)
+	}
+	if len(f.streams) != 0 {
+		t.Fatalf("no watch was asked, got %v", f.streams)
+	}
+	// The checks look at the service directory.
+	if !strings.Contains(f.calls[0], gitPrefix+dir) {
+		t.Fatalf("git must run in the service dir: %v", f.calls[0])
+	}
+}
+
+func TestDeployServiceWatchFollowsTheRun(t *testing.T) {
+	f := newFakeEnv(t)
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+	if res[0].Err != nil {
+		t.Fatal(res[0].Err)
+	}
+	want := []string{"gh run watch 987654 --repo Drafteame/api --exit-status"}
+	if !reflect.DeepEqual(f.streams, want) {
+		t.Fatalf("watch = %v, want %v", f.streams, want)
+	}
+}
+
+func TestWatchExitsWithTheCodeOfTheRun(t *testing.T) {
+	f := newFakeEnv(t)
+	f.stream = func() error { return osexec.Command("sh", "-c", "exit 3").Run() }
+
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+	var ee *ExitError
+	if !errors.As(res[0].Err, &ee) || ee.Code != 3 {
+		t.Fatalf("want an ExitError with code 3, got %v", res[0].Err)
+	}
+}
+
+// Anything that makes the remote branch differ from the code at hand ends before the dispatch.
+func TestDeployServiceRefusesBeforeDispatching(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(f *fakeEnv)
+		want    string
+	}{
+		{"uncommitted changes", func(f *fakeEnv) { f.answers["status --porcelain"] = " M internal/x.go\n" }, "uncommitted"},
+		{"branch not pushed", func(f *fakeEnv) { f.answers["ls-remote"] = "" }, "not pushed"},
+		{"unpushed commits", func(f *fakeEnv) { f.answers["ls-remote"] = otherSHA + "\trefs/heads/feat/live\n" }, "unpushed"},
+		{"detached HEAD", func(f *fakeEnv) { f.answers["rev-parse --abbrev-ref HEAD"] = "HEAD\n" }, "detached"},
+		{"another repository", func(f *fakeEnv) { f.answers["remote get-url origin"] = "git@github.com:Drafteame/draft.git\n" }, "Drafteame/api"},
+		{"git fails", func(f *fakeEnv) { f.fail["ls-remote"] = errors.New("network down") }, "network down"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeEnv(t)
+			tt.prepare(f)
+			res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+			if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), tt.want) {
+				t.Fatalf("err = %v, want it to mention %q", res[0].Err, tt.want)
+			}
+			if len(f.dispatched()) != 0 || len(f.streams) != 0 {
+				t.Fatalf("nothing may be dispatched or watched: %v %v", f.dispatched(), f.streams)
+			}
+		})
+	}
+}
+
+func TestDeployServiceRejectsProdWithoutRunningAnything(t *testing.T) {
+	f := newFakeEnv(t)
+	res := DeployService(ProdEnv, []string{draftDeployDir(t)}, Options{})
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "only by CI") {
+		t.Fatalf("prod must be rejected, got %v", res[0].Err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("nothing may run, got %v", f.calls)
+	}
+}
+
+func TestDeployServiceUnknownTypeRunsNothing(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: ecs-go\n")
+
+	res := DeployService(DevEnv, []string{dir}, Options{})
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "ecs-go") || len(f.calls) != 0 {
+		t.Fatalf("unknown type must fail clearly and run nothing: %v %v", res[0].Err, f.calls)
+	}
+}
+
+func TestDeployServiceNeedsServiceName(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: draft-deploy\n")
+	writeFile(t, filepath.Join(dir, "service.pkl"), "name = \"x\"\n")
+
+	res := DeployService(DevEnv, []string{dir}, Options{})
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "SERVICE_NAME") || len(f.calls) != 0 {
+		t.Fatalf("a missing SERVICE_NAME must fail before any command: %v %v", res[0].Err, f.calls)
+	}
+}
+
+func TestDeployFunctionIsRejectedForDraftDeploy(t *testing.T) {
+	f := newFakeEnv(t)
+	err := DeployFunction(DevEnv, draftDeployDir(t), []string{"fn"})
+	if err == nil || !strings.Contains(err.Error(), "whole service") || !strings.Contains(err.Error(), "draft deploy:dev") {
+		t.Fatalf("deploy:func must explain that the service is deployed whole and how, got %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("nothing may run, got %v", f.calls)
+	}
+}
+
+// When `gh workflow run` prints no URL the run is found by its run-name, ignoring older runs and other inputs.
+func TestFindRunFallsBackToTheRunList(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["gh workflow run"] = "Created workflow_dispatch event\n"
+	f.answers["gh run list"] = `[
+	  {"databaseId": 1, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/1", "createdAt": "2026-12-14T08:00:00Z"},
+	  {"databaseId": 2, "displayTitle": "Manual redeploy: (dev) other feat/live", "url": "https://github.com/Drafteame/api/actions/runs/2", "createdAt": "2026-12-14T10:00:05Z"},
+	  {"databaseId": 3, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/3", "createdAt": "2026-12-14T10:00:07Z"}
+	]`
+	url, id := findRun("", "dev", "usertracking", "feat/live", now())
+	if url != "https://github.com/Drafteame/api/actions/runs/3" || id != "3" {
+		t.Fatalf("got %q %q", url, id)
+	}
+}
+
+func TestFindRunGivesUpAfterABoundedWait(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["gh run list"] = "[]"
+	if url, _ := findRun("", "dev", "usertracking", "feat/live", now()); url != "" {
+		t.Fatalf("found %q in an empty list", url)
+	}
+	if f.sleeps != runLookups-1 {
+		t.Fatalf("slept %d times, want %d", f.sleeps, runLookups-1)
+	}
+}
+
+func TestWatchWithoutAFoundRunIsAnError(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["gh workflow run"] = ""
+	f.answers["gh run list"] = "[]"
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+	if res[0].Err == nil || len(f.streams) != 0 {
+		t.Fatalf("an unfound run cannot be watched: %v %v", res[0].Err, f.streams)
+	}
+}

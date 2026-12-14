@@ -17,14 +17,21 @@ import (
 const deployRegion = "us-east-2"
 
 // DeployFunction packages and deploys one or more Lambda functions using the given env config.
+// Serverless services are packaged with sls and updated through the AWS CLI; draft-deploy
+// services are refused: their aliases are only moved by draft-deploy, in the workflow.
 // serviceArg can be a service name or a path. All functions must belong to the same service.
 func DeployFunction(env EnvConfig, serviceArg string, functionNames []string) error {
-	absPath, err := resolveService(serviceArg)
+	svc, err := resolveService(serviceArg, env.Stage())
 	if err != nil {
 		return err
 	}
 
-	skip, err := validateServiceDir(absPath)
+	if svc.Tool == toolDraftDeploy {
+		return rejectFunctions(env, svc)
+	}
+
+	absPath := svc.Dir
+	skip, err := validateServiceDir(svc)
 	if err != nil {
 		return err
 	}

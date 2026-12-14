@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -18,13 +19,17 @@ func NewFuncCmd(env deployaction.EnvConfig) *cobra.Command {
 		Short: fmt.Sprintf("Deploy one or more Lambda functions to %s", stage),
 		Long: fmt.Sprintf(`Package and deploy one or more Lambda functions to %s.
 
-The service argument can be a service name (from serverless.yml) or a path.
+The service argument can be a service name (serverless.yml service: or service.pkl name) or a path.
 All functions must belong to the same service; the service is packaged once.
+
+Only Serverless services (deploy.type absent, empty or serverless-go in the service deploy.yml,
+for this stage) can be deployed function by function. A draft-deploy service is refused: its
+workflow deploys the whole service; use draft deploy:%s instead. Any other deploy.type is an error.
 
 Examples:
   draft deploy:func:%s gamestats storegamestats
   draft deploy:func:%s gamestats storegamestats otherlambda
-  draft deploy:func:%s services/gamestats storegamestats`, stage, stage, stage, stage),
+  draft deploy:func:%s services/gamestats storegamestats`, stage, stage, stage, stage, stage),
 		Args: cobra.MinimumNArgs(2),
 		Run: func(c *cobra.Command, args []string) {
 			common.ChDir(c)
@@ -39,13 +44,28 @@ Examples:
 // NewServiceCmd returns a deploy service command for the given environment.
 func NewServiceCmd(env deployaction.EnvConfig) *cobra.Command {
 	stage := env.Stage()
-	return &cobra.Command{
+	var opts deployaction.Options
+	cmd := &cobra.Command{
 		Use:   fmt.Sprintf("deploy:%s <service|path> [service|path...]", stage),
 		Short: fmt.Sprintf("Deploy one or more services to %s", stage),
-		Long: fmt.Sprintf(`Deploy Serverless services to %s without changing directories.
+		Long: fmt.Sprintf(`Deploy services to %s without changing directories.
 
-Accepts service names (from serverless.yml service: field) or paths.
-Searches the git repository root to resolve service names.
+Accepts service names (serverless.yml service: or service.pkl name) or paths.
+Searches the git repository root to resolve service names. If the same name is
+declared by both a serverless.yml and a service.pkl, deploy.yml decides.
+
+The tool is chosen from deploy.type in the service deploy.yml, for this stage
+(a string, or a map by stage):
+  absent, empty or serverless-go  Serverless (npm run deploy), from this machine.
+  draft-deploy                    Not deployed from this machine: the "Manual redeploy (V2)"
+                                  workflow of Drafteame/api is dispatched (gh workflow run) for
+                                  the current branch and the link to the run is printed. The
+                                  branch must be pushed and HEAD must be what origin has;
+                                  uncommitted or unpushed changes are an error and nothing is
+                                  dispatched. The workflow service input is deploy.envs.SERVICE_NAME.
+                                  Needs gh, authenticated. In prod it is refused: prod is deployed
+                                  only by CI (tag), with a progressive rollout.
+Any other value is an error and nothing is deployed.
 
 Examples:
   draft deploy:%s gamestats
@@ -56,7 +76,7 @@ Examples:
 		Run: func(c *cobra.Command, args []string) {
 			common.ChDir(c)
 
-			results := deployaction.DeployService(env, args)
+			results := deployaction.DeployService(env, args, opts)
 
 			hasError := false
 			if len(results) > 1 {
@@ -72,8 +92,22 @@ Examples:
 			}
 
 			if hasError {
-				log.Exitf(1, "one or more deploys failed")
+				log.Exitf(exitCode(results), "one or more deploys failed")
 			}
 		},
 	}
+	cmd.Flags().BoolVar(&opts.Watch, "watch", false,
+		"Follow the dispatched workflow run until it ends and exit with its code (draft-deploy services only)")
+	return cmd
+}
+
+// exitCode is the code of the first failed deploy that carries one (a watched run), else 1.
+func exitCode(results []deployaction.DeployResult) int {
+	for _, r := range results {
+		var ee *deployaction.ExitError
+		if errors.As(r.Err, &ee) {
+			return ee.Code
+		}
+	}
+	return 1
 }

@@ -16,6 +16,7 @@ A CLI tool to scaffold services, Lambda functions, and domain layers for Draftea
   - [Creating a Domain Layer](#creating-a-domain-layer)
   - [Mock Generation](#mock-generation)
   - [Invoking Lambdas Locally](#invoking-lambdas-locally)
+  - [Deploying Services](#deploying-services)
   - [Local Development](#local-development)
   - [Sentry Management](#sentry-management)
   - [Database Tunnel Management](#database-tunnel-management)
@@ -412,6 +413,36 @@ draft invoke --body-file event.json path/to/lambda
   }
 }
 ```
+
+---
+
+### Deploying Services
+
+`draft deploy:<stage>` and `draft deploy:func:<stage>` (stages `dev` and `feature`; `deploy:prod` for services) deploy services by name or path without changing directories. The command picks the deploy tool from `deploy.type` in the service's `deploy.yml`, evaluated for the command's stage:
+
+| `deploy.type` for the stage | `deploy:<stage>` | `deploy:func:<stage>` |
+|---|---|---|
+| absent, empty, or no entry for the stage | Serverless from this machine (unchanged) | Serverless (unchanged) |
+| `serverless-go` | Serverless from this machine (unchanged) | Serverless (unchanged) |
+| `draft-deploy` | dispatches the "Manual redeploy (V2)" workflow of `Drafteame/api` | refused |
+| anything else | error, nothing is deployed | error, nothing is deployed |
+
+`deploy.type` is either a string (`type: serverless-go`) or a map by stage (`type: { dev: draft-deploy, feature: serverless-go, prod: serverless-go }`), resolved like CI does.
+
+A service name is found in a `serverless.yml` (`service:`) or a `service.pkl` (`name = "..."`); if both declare it, `deploy.yml` decides which one is used.
+
+```bash
+draft deploy:dev usertracking            # tool chosen from deploy.yml
+draft deploy:dev usertracking --watch    # draft-deploy service: follow the workflow run and exit with its code
+draft deploy:func:dev gamestats fn1 fn2 # Serverless services only
+```
+
+draft-deploy services are not deployed from a laptop: their recoverable mode needs a CI run (the run id owns the deploy lease). `draft deploy:<stage>` runs `gh workflow run deploy_manual_all.yml --repo Drafteame/api --ref main` with `stage`, `version` (the current branch) and `service` (`deploy.envs.SERVICE_NAME` of the `deploy.yml`, which can differ from the name in `service.pkl`), prints the link to the run and, with `--watch`, follows it with `gh run watch` and ends with its exit code.
+
+- Before dispatching, `origin` must be `Drafteame/api`, the branch must be pushed and the local HEAD must be what `origin` has; uncommitted changes (tracked files) or unpushed commits are an error and nothing is dispatched.
+- Needs `gh`, authenticated with access to `Drafteame/api`.
+- `deploy:func` of a draft-deploy service is refused: the workflow deploys the whole service. Use `draft deploy:<stage> <service>`.
+- `deploy:prod` of a draft-deploy service is refused: prod is deployed only by CI (tag), with a progressive rollout. Serverless services keep their current prod behavior.
 
 ---
 
