@@ -1,3 +1,9 @@
+## v1.29.0 (2026-12-14)
+
+
+- chore(ci): update vendor hash for version 1.29.0
+- feat(deploy): choose the deploy tool from deploy.type in deploy.yml [DEV-1144] (#229)
+
 ## v1.28.0 (2026-11-25)
 
 
