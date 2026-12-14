@@ -66,6 +66,11 @@ draft db:connect stop postgres turbo-dev             # Stop a specific tunnel
 draft db:connect stop postgres                       # Stop all postgres tunnels
 draft db:connect stop --all                          # Stop all active tunnels
 
+# Deploy services (tool chosen from deploy.type in the service deploy.yml)
+draft deploy:dev <service|path>                         # serverless-go/absent -> npm run deploy; draft-deploy -> draft-deploy deploy
+draft deploy:func:dev <service|path> <fn> [fn...]       # serverless-go/absent -> sls package + update-function-code; draft-deploy -> one draft-deploy --function per fn
+draft deploy:dev <service> --rollout direct             # draft-deploy only (direct|gradual)
+
 # Mockery mock generation
 draft mockery                                           # Run mockery for all .mockery.pkg.yml files
 draft mockery path/to/.mockery.pkg.yml                 # Run mockery for specific package configs
@@ -225,6 +230,13 @@ The `new:domain` action integrates with the mockery action layer:
 - Passes context for cancellation support
 - Runs with jobsNum=2 for concurrent service and repository mock generation
 - Benefits from progress reporting and error handling of the main mockery action
+
+### Deploy Commands
+`draft deploy:<stage>` / `draft deploy:func:<stage>` (`cmd/commands/deploy`, `internal/actions/deploy`) pick the tool per service from `deploy.type` in its `deploy.yml`, with the same semantics as CI (`deploy_type_of` in backend-ci): a string applies to every stage, a map is indexed by the command's stage, and absent/empty/missing-stage means Serverless. `serverless-go` is Serverless, `draft-deploy` is the draft-deploy CLI, any other value is an error before anything runs; an unparseable `deploy.yml` is also an error.
+
+- `deploytype.go` resolves the type; `resolve.go` finds services by name in `serverless.yml` (`service:`) and `service.pkl` (`name = "..."`, top-level literal), and when both match `deploy.yml` decides; `draftdeploy.go` holds the draft-deploy path.
+- draft-deploy path: always passes `--state-table` and `--package-bucket` (without them the recovery ledger is inert), a per-attempt `--request-id` (`local-<user>-<service>[-<fn>]-<stage>-<shortsha>-<timestamp>`, sanitized to `[A-Za-z0-9._-]`, max 120 chars, same rule as `recovery_request_id`), and `--rollout` only when the flag is set. Feature needs `DRAFT_DEPLOY_PACKAGE_BUCKET`. `deploy:func` runs functions in series and never calls `update-function-code`/`update-alias` on a draft-deploy service (it would break the ledger). `deploy:prod` of a draft-deploy service is refused (prod ships from CI with a progressive rollout); Serverless prod is unchanged.
+- Tests stub `lookPath`, `runDraftDeploy`, `now`, `currentUser` and `gitShortSHA`; they never run draft-deploy.
 
 ### DB Connect Command
 `draft db:connect` manages SSM port-forwarding tunnels to remote databases. Unlike other commands it uses subcommands (not the flat `cmd:subcmd` pattern):

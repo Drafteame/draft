@@ -17,14 +17,28 @@ import (
 const deployRegion = "us-east-2"
 
 // DeployFunction packages and deploys one or more Lambda functions using the given env config.
+// Serverless services are packaged with sls and updated through the AWS CLI; draft-deploy
+// services are deployed only through draft-deploy, never by moving aliases directly.
 // serviceArg can be a service name or a path. All functions must belong to the same service.
-func DeployFunction(env EnvConfig, serviceArg string, functionNames []string) error {
-	absPath, err := resolveService(serviceArg)
+func DeployFunction(env EnvConfig, serviceArg string, functionNames []string, opts Options) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+
+	svc, err := resolveService(serviceArg, env.Stage())
 	if err != nil {
 		return err
 	}
 
-	skip, err := validateServiceDir(absPath)
+	if svc.Tool == toolDraftDeploy {
+		return deployFunctionsWithDraftDeploy(env, svc, functionNames, opts)
+	}
+	if opts.Rollout != "" {
+		log.Warnf("--rollout is ignored for Serverless service %s", svc.Name)
+	}
+
+	absPath := svc.Dir
+	skip, err := validateServiceDir(svc)
 	if err != nil {
 		return err
 	}
@@ -217,4 +231,44 @@ func parseServiceName(slsFile string) (string, error) {
 	}
 
 	return "", fmt.Errorf("could not find 'service:' field in serverless.yml")
+}
+
+// deployFunctionsWithDraftDeploy deploys each function with its own draft-deploy
+// run, in series: the lease is per service, so parallel runs would collide.
+func deployFunctionsWithDraftDeploy(env EnvConfig, svc service, functionNames []string, opts Options) error {
+	if err := rejectProd(env, svc); err != nil {
+		return err
+	}
+
+	skip, err := validateServiceDir(svc)
+	if err != nil {
+		return err
+	}
+	if skip {
+		log.Warnf("Skipping %s: .deployignore found", svc.Dir)
+		return nil
+	}
+
+	errs := deployWithDraftDeploy(env, svc, functionNames, opts)
+	if len(errs) != len(functionNames) {
+		// Setup failure (binary or bucket): one error for the whole request.
+		return errs[0]
+	}
+
+	hasError := false
+	if len(functionNames) > 1 {
+		log.Info("\n─── Deploy Summary ───")
+	}
+	for i, e := range errs {
+		if e != nil {
+			log.Errorf("✗ %s: %v", functionNames[i], e)
+			hasError = true
+		} else {
+			log.Successf("✓ %s", functionNames[i])
+		}
+	}
+	if hasError {
+		return fmt.Errorf("one or more function deploys failed")
+	}
+	return nil
 }

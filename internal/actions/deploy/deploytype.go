@@ -1,0 +1,116 @@
+package deploy
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const deployFile = "deploy.yml"
+
+// Deploy types declared in deploy.yml (`deploy.type`).
+const (
+	typeServerlessGo = "serverless-go"
+	typeDraftDeploy  = "draft-deploy"
+)
+
+// tool is the deploy tool a service uses for a stage.
+type tool int
+
+const (
+	toolServerless tool = iota
+	toolDraftDeploy
+)
+
+func (t tool) String() string {
+	if t == toolDraftDeploy {
+		return typeDraftDeploy
+	}
+	return "serverless"
+}
+
+// deployTypeOf returns the raw deploy.type of the service in dir for stage, with
+// the same semantics as CI (deploy_type_of in backend-ci):
+//   - a string applies to every stage;
+//   - a mapping applies the entry of the stage, and a stage without entry is empty;
+//   - a missing file, a missing deploy.type or a null value is empty.
+//
+// A deploy.yml that does not parse is an error: guessing Serverless for a
+// service that may already be managed by draft-deploy would be unsafe.
+func deployTypeOf(dir, stage string) (string, error) {
+	path := filepath.Join(dir, deployFile)
+	content, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", path, err)
+	}
+
+	var doc struct {
+		Deploy struct {
+			Type yaml.Node `yaml:"type"`
+		} `yaml:"deploy"`
+	}
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		return "", fmt.Errorf("parsing %s: %w", path, err)
+	}
+
+	node := doc.Deploy.Type
+	switch node.Kind {
+	case 0: // no deploy.type
+		return "", nil
+	case yaml.ScalarNode:
+		return scalarType(&node), nil
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if node.Content[i].Value != stage {
+				continue
+			}
+			v := node.Content[i+1]
+			if v.Kind != yaml.ScalarNode {
+				return "", fmt.Errorf("%s: deploy.type.%s must be a string", path, stage)
+			}
+			return scalarType(v), nil
+		}
+		return "", nil
+	default:
+		return "", fmt.Errorf("%s: deploy.type must be a string or a map by stage", path)
+	}
+}
+
+func scalarType(n *yaml.Node) string {
+	if n.Tag == "!!null" {
+		return ""
+	}
+	return strings.TrimSpace(n.Value)
+}
+
+// toolForType maps a deploy.type to the tool that deploys it. An empty type is
+// Serverless; an unknown one is an error so nothing runs with the wrong tool.
+func toolForType(dir, stage, deployType string) (tool, error) {
+	switch deployType {
+	case "", typeServerlessGo:
+		return toolServerless, nil
+	case typeDraftDeploy:
+		return toolDraftDeploy, nil
+	default:
+		return 0, fmt.Errorf(
+			"unsupported deploy.type %q for stage %q in %s (supported: %s, %s)",
+			deployType, stage, filepath.Join(dir, deployFile), typeServerlessGo, typeDraftDeploy,
+		)
+	}
+}
+
+// toolOf resolves which tool deploys the service in dir for stage.
+func toolOf(dir, stage string) (tool, error) {
+	t, err := deployTypeOf(dir, stage)
+	if err != nil {
+		return 0, err
+	}
+	return toolForType(dir, stage, t)
+}
