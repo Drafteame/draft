@@ -3,6 +3,7 @@ package newservice
 import (
 	"errors"
 	"os"
+	"strings"
 
 	"github.com/Drafteame/draft/internal/dtos"
 	"github.com/Drafteame/draft/internal/pkg/dirs"
@@ -41,6 +42,8 @@ func (ns *NewService) exec() error {
 	switch ns.input.ServiceFramework {
 	case "sls":
 		return ns.createServerless()
+	case templates.FrameworkDraftDeploy:
+		return ns.createDraftDeploy()
 	default:
 		return errors.New("unsupported service framework")
 	}
@@ -56,6 +59,40 @@ func (ns *NewService) createServerless() error {
 	}
 
 	return ns.createFiles()
+}
+
+func (ns *NewService) createDraftDeploy() error {
+	if err := dirs.Create(ns.input.ServicePath + "/config/app"); err != nil {
+		return err
+	}
+
+	if err := ns.createLambdaFolders(); err != nil {
+		return err
+	}
+
+	configPkl, err := templates.LambdaConfigPkl(ns.input.LambdaType, ns.input)
+	if err != nil {
+		return err
+	}
+
+	entries := []dtos.FileEntry{
+		{Path: "/service.pkl", Data: ns.tmpl.ServicePkl},
+		{Path: "/PklProject", Data: ns.tmpl.PklProject},
+		{Path: "/deploy.yml", Data: ns.tmpl.DeployYAML},
+		{Path: "/deps.go", Data: ns.tmpl.DepsGo},
+		{Path: "/config/app/app.pkl", Data: ns.tmpl.Config.App.AppPkl},
+		{Path: "/config/app/modules.pkl", Data: ns.tmpl.Config.App.ModulesPkl},
+	}
+
+	entries = append(entries, ns.getEntries()...)
+
+	for i, e := range entries {
+		if strings.HasSuffix(e.Path, "/lambda-config.yml") {
+			entries[i] = dtos.FileEntry{Path: strings.TrimSuffix(e.Path, ".yml") + ".pkl", Data: configPkl}
+		}
+	}
+
+	return ns.writeFiles(entries)
 }
 
 func (ns *NewService) createAllDirs() error {
@@ -85,8 +122,10 @@ func (ns *NewService) createLambdaFolders() error {
 }
 
 func (ns *NewService) createFiles() error {
-	files := ns.getFileList()
+	return ns.writeFiles(ns.getFileList())
+}
 
+func (ns *NewService) writeFiles(files []dtos.FileEntry) error {
 	for _, file := range files {
 		if err := os.WriteFile(ns.input.ServicePath+file.Path, file.Data, 0755); err != nil {
 			return err

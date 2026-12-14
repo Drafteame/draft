@@ -20,6 +20,8 @@ type ServiceInput struct {
 	SentryDSN             string
 	NextImportTag         string
 	NextLambdaImportTag   string
+	NextPklResourceTag    string
+	NextPklHTTPAPITag     string
 	IsLegacy              bool
 	UseDig                bool
 	ReservedConcurrency   string

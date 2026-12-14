@@ -1,0 +1,19 @@
+import "@jumpship/functionconfig.pkl" as fn
+import "@jumpshipshared/concurrency.pkl" as conc
+
+local stg = read?("env:STAGE") ?? "dev"
+
+func = new Mapping {
+  ["{{ .LambdaName }}"] = new fn.FunctionConfig {
+    // reservedConcurrency.{{ .ReservedConcurrency }}: only prod reserves concurrency, never 0 (it would throttle the function).
+    concurrency = if (stg == "prod") conc.resolve(stg, "{{ .ConcurrencyTier }}", "{{ .ConcurrencyKind }}") else null
+    // Add the event sources of the function, e.g. an EventBridge rule:
+    //   new Mapping {
+    //     ["eventBridge"] = new fn.EventBridgeEvent {
+    //       name = "{{ .LambdaName }}"
+    //       pattern = new Mapping { ["source"] = new Listing { "custom.source" } }
+    //     }
+    //   }
+    events = new Listing {}
+  }
+}

@@ -1,0 +1,12 @@
+schemaVersion: 1
+deploy:
+  type: draft-deploy
+  envs:
+    SERVICE_NAME: {{ .NormalizedServiceName }}
+  groups:
+    - {{ .NormalizedServiceName }}
+    - otel
+  # The feature stage is not defined for draft-deploy yet (account, VPC and API
+  # domain are not decided): remove this skip when it is.
+  skip:
+    feature: true

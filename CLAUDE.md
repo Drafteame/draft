@@ -162,6 +162,13 @@ Domain structure varies by database type:
 - `NormalizeServicePackage()` - Converts to snake_case for Go package names (e.g., "My Service" → "my_service")
 - Locating services in monorepos
 
+### draft-deploy vs Serverless services
+`new:service` generates a draft-deploy service (`ServiceFramework = "dd"`, templates in `internal/templates/tmpl/dd/`): `service.pkl`, `PklProject`, `deploy.yml` (`skip.feature: true` until the feature stage is defined), `deps.go`, `config/app/*` and a `cmd/<type>/<name>/lambda-config.pkl` per Lambda. No `serverless.yml`, `package.json` or `config/sls/*`. `-l` (legacy) keeps `ServiceFramework = "sls"`.
+- `service.pkl` has the execution role as `resources.role` (managed by draft-deploy, trust `lambda.amazonaws.com`, the statements of `config/sls/lambda-role.yml` plus a `vpc-access` policy for the ENI permissions `AWSLambdaVPCAccessExecutionRole` gave), the environment, `otelConfigLayerVersions` (per stage, `throw` if missing) and, when needed, the HTTP API (`resources.httpApi` managed by draft-deploy + `httpApi` block, no `apiId`). The custom domain is `api-origin.<stage>.draftea.com` (`httpDomains`); stages without an entry get no mapping.
+- `new:lambda` picks the layout by file: `service.pkl` present → writes `lambda-config.pkl` (functions are found by glob, `deps.go` is still edited; an HTTP lambda declares the HTTP API in `service.pkl` through `data.NextPklResourceTag` / `data.NextPklHTTPAPITag` if it is not there); otherwise the Serverless path (`serverless.yml` + `lambda-config.yml`).
+- Reserved concurrency (`medium.http`) becomes `conc.resolve(stg, "medium", "http")` from `jumpshipshared`, only for prod (never 0).
+- Verify generated PKL with `pkl project resolve` + `STAGE=<stage> pkl eval -f json --project-dir <service> <service>/service.pkl` against the `config/pkl` of the monorepo.
+
 ### Legacy vs Modern Structure
 The tool supports two folder structures:
 - **Modern**: `cmd/<lambda-type>/<lambda-name>/`
