@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -13,45 +14,31 @@ import (
 // NewFuncCmd returns a deploy function command for the given environment.
 func NewFuncCmd(env deployaction.EnvConfig) *cobra.Command {
 	stage := env.Stage()
-	var opts deployaction.Options
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   fmt.Sprintf("deploy:func:%s <service|path> <function-name> [function-name...]", stage),
 		Short: fmt.Sprintf("Deploy one or more Lambda functions to %s", stage),
-		Long: fmt.Sprintf(`Deploy one or more Lambda functions to %s.
+		Long: fmt.Sprintf(`Package and deploy one or more Lambda functions to %s.
 
 The service argument can be a service name (serverless.yml service: or service.pkl name) or a path.
-All functions must belong to the same service.
+All functions must belong to the same service; the service is packaged once.
 
-The tool is chosen from deploy.type in the service deploy.yml, for this stage:
-  absent, empty or serverless-go  Serverless: the service is packaged once with sls,
-                                  then each function code is updated and its alias moved.
-  draft-deploy                    draft-deploy deploy --function <name>, once per function, in
-                                  series (the service lease is per service). It refuses --function
-                                  on services with HTTP API routes; its error is shown as is.
-                                  Needs draft-deploy in PATH; for feature stage also
-                                  DRAFT_DEPLOY_PACKAGE_BUCKET.
-Any other value is an error and nothing is deployed.
+Only Serverless services (deploy.type absent, empty or serverless-go in the service deploy.yml,
+for this stage) can be deployed function by function. A draft-deploy service is refused: its
+workflow deploys the whole service; use draft deploy:%s instead. Any other deploy.type is an error.
 
 Examples:
   draft deploy:func:%s gamestats storegamestats
   draft deploy:func:%s gamestats storegamestats otherlambda
-  draft deploy:func:%s services/gamestats storegamestats`, stage, stage, stage, stage),
+  draft deploy:func:%s services/gamestats storegamestats`, stage, stage, stage, stage, stage),
 		Args: cobra.MinimumNArgs(2),
 		Run: func(c *cobra.Command, args []string) {
 			common.ChDir(c)
 
-			if err := deployaction.DeployFunction(env, args[0], args[1:], opts); err != nil {
+			if err := deployaction.DeployFunction(env, args[0], args[1:]); err != nil {
 				log.Exitf(1, "deploy:func:%s failed: %v", stage, err)
 			}
 		},
 	}
-	addRolloutFlag(cmd, &opts)
-	return cmd
-}
-
-func addRolloutFlag(cmd *cobra.Command, opts *deployaction.Options) {
-	cmd.Flags().StringVar(&opts.Rollout, "rollout", "",
-		"Rollout strategy passed to draft-deploy: direct or gradual (default: draft-deploy's own; ignored for Serverless services)")
 }
 
 // NewServiceCmd returns a deploy service command for the given environment.
@@ -69,12 +56,15 @@ declared by both a serverless.yml and a service.pkl, deploy.yml decides.
 
 The tool is chosen from deploy.type in the service deploy.yml, for this stage
 (a string, or a map by stage):
-  absent, empty or serverless-go  Serverless (npm run deploy).
-  draft-deploy                    draft-deploy deploy, with its state table and package
-                                  bucket so deploys are recoverable. Needs draft-deploy
-                                  in PATH; for feature stage also DRAFT_DEPLOY_PACKAGE_BUCKET.
-                                  In prod it is refused: prod is deployed only by CI (tag),
-                                  with a progressive rollout.
+  absent, empty or serverless-go  Serverless (npm run deploy), from this machine.
+  draft-deploy                    Not deployed from this machine: the "Manual redeploy (V2)"
+                                  workflow of Drafteame/api is dispatched (gh workflow run) for
+                                  the current branch and the link to the run is printed. The
+                                  branch must be pushed and HEAD must be what origin has;
+                                  uncommitted or unpushed changes are an error and nothing is
+                                  dispatched. The workflow service input is deploy.envs.SERVICE_NAME.
+                                  Needs gh, authenticated. In prod it is refused: prod is deployed
+                                  only by CI (tag), with a progressive rollout.
 Any other value is an error and nothing is deployed.
 
 Examples:
@@ -102,10 +92,22 @@ Examples:
 			}
 
 			if hasError {
-				log.Exitf(1, "one or more deploys failed")
+				log.Exitf(exitCode(results), "one or more deploys failed")
 			}
 		},
 	}
-	addRolloutFlag(cmd, &opts)
+	cmd.Flags().BoolVar(&opts.Watch, "watch", false,
+		"Follow the dispatched workflow run until it ends and exit with its code (draft-deploy services only)")
 	return cmd
+}
+
+// exitCode is the code of the first failed deploy that carries one (a watched run), else 1.
+func exitCode(results []deployaction.DeployResult) int {
+	for _, r := range results {
+		var ee *deployaction.ExitError
+		if errors.As(r.Err, &ee) {
+			return ee.Code
+		}
+	}
+	return 1
 }

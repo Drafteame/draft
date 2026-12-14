@@ -3,6 +3,7 @@ package deploy
 import (
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -158,76 +159,6 @@ func TestPickMatchDeployYmlDecides(t *testing.T) {
 	}
 }
 
-func TestSanitizeRequestID(t *testing.T) {
-	if got := sanitizeRequestID("local-ni co/ñ-svc@dev:abc"); got != "local-ni-co---svc-dev-abc" {
-		t.Fatalf("got %q", got)
-	}
-
-	long := strings.Repeat("a", 200)
-	got := sanitizeRequestID(long)
-	if len(got) != maxRequestIDLen {
-		t.Fatalf("len = %d, want %d", len(got), maxRequestIDLen)
-	}
-	if got2 := sanitizeRequestID(strings.Repeat("a", 199) + "b"); got2 == got {
-		t.Fatal("distinct long inputs must stay distinct")
-	}
-	if invalidRequestIDChars.MatchString(got) {
-		t.Fatalf("invalid chars in %q", got)
-	}
-}
-
-func TestNewRequestID(t *testing.T) {
-	ts := time.Date(2026, 12, 14, 10, 30, 5, 0, time.UTC)
-	got := newRequestID("nico", "usertracking", "dev", "abc1234", ts)
-	if want := "local-nico-usertracking-dev-abc1234-20261214T103005Z"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	if got := newRequestID("", "s", "dev", "", ts); got != "local-unknown-s-dev-nogit-20261214T103005Z" {
-		t.Fatalf("defaults: %q", got)
-	}
-}
-
-func TestRecoveryStore(t *testing.T) {
-	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-
-	table, bucket, err := recoveryStore("dev", env(nil))
-	if err != nil || table != "draft_deploy_state" || bucket != "draft-deploy-packages-dev" {
-		t.Fatalf("dev: %q %q %v", table, bucket, err)
-	}
-	if _, bucket, _ = recoveryStore("prod", env(nil)); bucket != "draft-deploy-packages-prod" {
-		t.Fatalf("prod bucket %q", bucket)
-	}
-	if _, _, err = recoveryStore("feature", env(nil)); err == nil || !strings.Contains(err.Error(), "DRAFT_DEPLOY_PACKAGE_BUCKET") {
-		t.Fatalf("feature without bucket must fail naming the env var, got %v", err)
-	}
-	table, bucket, err = recoveryStore("feature", env(map[string]string{
-		"DRAFT_DEPLOY_PACKAGE_BUCKET": "my-bucket", "DRAFT_DEPLOY_STATE_TABLE": "my_table",
-	}))
-	if err != nil || table != "my_table" || bucket != "my-bucket" {
-		t.Fatalf("feature override: %q %q %v", table, bucket, err)
-	}
-}
-
-func TestDraftDeployArgs(t *testing.T) {
-	got := draftDeployArgs(DevEnv, "/r/svc", "draft-deploy-packages-dev", "draft_deploy_state", "rid", "", "")
-	want := []string{
-		"deploy", "--service-dir", "/r/svc", "--stage", "dev", "--profile", "draftea-dev", "--source", "local",
-		"--state-table", "draft_deploy_state", "--package-bucket", "draft-deploy-packages-dev", "--request-id", "rid",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got  %v\nwant %v", got, want)
-	}
-
-	got = draftDeployArgs(FeatureEnv, "/r/svc", "b", "t", "rid", "gradual", "fn1")
-	want = []string{
-		"deploy", "--service-dir", "/r/svc", "--stage", "feature", "--profile", "draftea-feature", "--source", "local",
-		"--state-table", "t", "--package-bucket", "b", "--request-id", "rid", "--rollout", "gradual", "--function", "fn1",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got  %v\nwant %v", got, want)
-	}
-}
-
 func TestRejectProd(t *testing.T) {
 	err := rejectProd(ProdEnv, service{Name: "usertracking", Tool: toolDraftDeploy})
 	if err == nil || !strings.Contains(err.Error(), "only by CI") || !strings.Contains(err.Error(), "progressive") {
@@ -241,136 +172,251 @@ func TestRejectProd(t *testing.T) {
 	}
 }
 
-// stubRunner replaces the draft-deploy seams and records each invocation.
-func stubRunner(t *testing.T, failOn int) *[][]string {
-	t.Helper()
-	var calls [][]string
-	origLook, origRun, origNow, origUser, origSHA := lookPath, runDraftDeploy, now, currentUser, gitShortSHA
-	t.Cleanup(func() {
-		lookPath, runDraftDeploy, now, currentUser, gitShortSHA = origLook, origRun, origNow, origUser, origSHA
-	})
+func TestWorkflowArgs(t *testing.T) {
+	got := workflowArgs("dev", "feat/live", "usertracking")
+	want := []string{
+		"workflow", "run", "deploy_manual_all.yml", "--repo", "Drafteame/api", "--ref", "main",
+		"-f", "stage=dev", "-f", "version=feat/live", "-f", "service=usertracking",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	for _, a := range got {
+		if strings.HasPrefix(a, "groups=") {
+			t.Fatal("the dispatch must not send groups")
+		}
+	}
+}
 
-	lookPath = func(string) (string, error) { return "/bin/draft-deploy", nil }
-	runDraftDeploy = func(args []string) error {
-		calls = append(calls, args)
-		if failOn == len(calls) {
-			return errors.New("exit status 1")
+// fakeEnv replaces the command seams. Every command is recorded as "name arg arg"; answers maps a prefix of that line to
+// its stdout (the longest prefix wins) and fail maps a prefix to an error.
+type fakeEnv struct {
+	calls   []string
+	streams []string
+	answers map[string]string
+	fail    map[string]error
+	stream  func() error
+	sleeps  int
+}
+
+const (
+	okSHA     = "1111111111111111111111111111111111111111"
+	otherSHA  = "2222222222222222222222222222222222222222"
+	runURL    = "https://github.com/Drafteame/api/actions/runs/987654"
+	dispatch  = "gh workflow run deploy_manual_all.yml --repo Drafteame/api --ref main -f stage=dev -f version=feat/live -f service=usertracking"
+	gitPrefix = "git -C "
+)
+
+func newFakeEnv(t *testing.T) *fakeEnv {
+	t.Helper()
+	f := &fakeEnv{answers: map[string]string{}, fail: map[string]error{}}
+	origRun, origStream, origSleep, origNow := runCmd, streamCmd, sleep, now
+	t.Cleanup(func() { runCmd, streamCmd, sleep, now = origRun, origStream, origSleep, origNow })
+
+	runCmd = func(name string, args ...string) (string, error) {
+		line := name + " " + strings.Join(args, " ")
+		f.calls = append(f.calls, line)
+		best, out := -1, ""
+		for prefix, ans := range f.answers {
+			if strings.Contains(line, prefix) && len(prefix) > best {
+				best, out = len(prefix), ans
+			}
+		}
+		for prefix, err := range f.fail {
+			if strings.Contains(line, prefix) {
+				return "", err
+			}
+		}
+		return out, nil
+	}
+	streamCmd = func(name string, args ...string) error {
+		f.streams = append(f.streams, name+" "+strings.Join(args, " "))
+		if f.stream != nil {
+			return f.stream()
 		}
 		return nil
 	}
+	sleep = func(time.Duration) { f.sleeps++ }
 	now = func() time.Time { return time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC) }
-	currentUser = func() string { return "nico" }
-	gitShortSHA = func(string) string { return "abc1234" }
-	return &calls
+
+	// A clean, pushed branch of the api repository, and a dispatch that prints the run.
+	f.answers["remote get-url origin"] = "git@github.com:Drafteame/api.git\n"
+	f.answers["rev-parse --abbrev-ref HEAD"] = "feat/live\n"
+	f.answers["status --porcelain"] = ""
+	f.answers["rev-parse HEAD"] = okSHA + "\n"
+	f.answers["ls-remote"] = okSHA + "\trefs/heads/feat/live\n"
+	f.answers["gh workflow run"] = "Created workflow_dispatch event\n" + runURL + "\n"
+	return f
 }
 
-func draftDeployDir(t *testing.T, name string) string {
+func (f *fakeEnv) dispatched() []string {
+	var out []string
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "gh workflow run") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func draftDeployDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: draft-deploy\n")
-	writeFile(t, filepath.Join(dir, "service.pkl"), "name = \""+name+"\"\n")
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: draft-deploy\n  envs:\n    SERVICE_NAME: usertracking\n  groups:\n    - usertracking\n")
+	// The name in service.pkl is not the one the workflow selects by.
+	writeFile(t, filepath.Join(dir, "service.pkl"), "name = \"usertracking-pkl\"\n")
 	return dir
 }
 
-func TestDeployServiceDraftDeployExactArgs(t *testing.T) {
-	calls := stubRunner(t, 0)
-	dir := draftDeployDir(t, "usertracking")
+func TestDeployServiceDispatchesTheWorkflow(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := draftDeployDir(t)
 
-	res := DeployService(DevEnv, []string{dir}, Options{Rollout: "direct"})
+	res := DeployService(DevEnv, []string{dir}, Options{})
 	if len(res) != 1 || res[0].Err != nil {
 		t.Fatalf("unexpected result %+v", res)
 	}
-	want := []string{
-		"deploy", "--service-dir", dir, "--stage", "dev", "--profile", "draftea-dev", "--source", "local",
-		"--state-table", "draft_deploy_state", "--package-bucket", "draft-deploy-packages-dev",
-		"--request-id", "local-nico-usertracking-dev-abc1234-20261214T100000Z", "--rollout", "direct",
+	if got := f.dispatched(); !reflect.DeepEqual(got, []string{dispatch}) {
+		t.Fatalf("dispatch = %v, want exactly %q", got, dispatch)
 	}
-	if len(*calls) != 1 || !reflect.DeepEqual((*calls)[0], want) {
-		t.Fatalf("got  %v\nwant %v", *calls, want)
+	if len(f.streams) != 0 {
+		t.Fatalf("no watch was asked, got %v", f.streams)
+	}
+	// The checks look at the service directory.
+	if !strings.Contains(f.calls[0], gitPrefix+dir) {
+		t.Fatalf("git must run in the service dir: %v", f.calls[0])
 	}
 }
 
-func TestDeployServiceRejectsProdWithoutRunning(t *testing.T) {
-	calls := stubRunner(t, 0)
-	dir := draftDeployDir(t, "usertracking")
+func TestDeployServiceWatchFollowsTheRun(t *testing.T) {
+	f := newFakeEnv(t)
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+	if res[0].Err != nil {
+		t.Fatal(res[0].Err)
+	}
+	want := []string{"gh run watch 987654 --repo Drafteame/api --exit-status"}
+	if !reflect.DeepEqual(f.streams, want) {
+		t.Fatalf("watch = %v, want %v", f.streams, want)
+	}
+}
 
-	res := DeployService(ProdEnv, []string{dir}, Options{})
+func TestWatchExitsWithTheCodeOfTheRun(t *testing.T) {
+	f := newFakeEnv(t)
+	f.stream = func() error { return osexec.Command("sh", "-c", "exit 3").Run() }
+
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+	var ee *ExitError
+	if !errors.As(res[0].Err, &ee) || ee.Code != 3 {
+		t.Fatalf("want an ExitError with code 3, got %v", res[0].Err)
+	}
+}
+
+// Anything that makes the remote branch differ from the code at hand ends before the dispatch.
+func TestDeployServiceRefusesBeforeDispatching(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(f *fakeEnv)
+		want    string
+	}{
+		{"uncommitted changes", func(f *fakeEnv) { f.answers["status --porcelain"] = " M internal/x.go\n" }, "uncommitted"},
+		{"branch not pushed", func(f *fakeEnv) { f.answers["ls-remote"] = "" }, "not pushed"},
+		{"unpushed commits", func(f *fakeEnv) { f.answers["ls-remote"] = otherSHA + "\trefs/heads/feat/live\n" }, "unpushed"},
+		{"detached HEAD", func(f *fakeEnv) { f.answers["rev-parse --abbrev-ref HEAD"] = "HEAD\n" }, "detached"},
+		{"another repository", func(f *fakeEnv) { f.answers["remote get-url origin"] = "git@github.com:Drafteame/draft.git\n" }, "Drafteame/api"},
+		{"git fails", func(f *fakeEnv) { f.fail["ls-remote"] = errors.New("network down") }, "network down"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeEnv(t)
+			tt.prepare(f)
+			res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+			if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), tt.want) {
+				t.Fatalf("err = %v, want it to mention %q", res[0].Err, tt.want)
+			}
+			if len(f.dispatched()) != 0 || len(f.streams) != 0 {
+				t.Fatalf("nothing may be dispatched or watched: %v %v", f.dispatched(), f.streams)
+			}
+		})
+	}
+}
+
+func TestDeployServiceRejectsProdWithoutRunningAnything(t *testing.T) {
+	f := newFakeEnv(t)
+	res := DeployService(ProdEnv, []string{draftDeployDir(t)}, Options{})
 	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "only by CI") {
 		t.Fatalf("prod must be rejected, got %v", res[0].Err)
 	}
-	if len(*calls) != 0 {
-		t.Fatalf("nothing may run, got %v", *calls)
+	if len(f.calls) != 0 {
+		t.Fatalf("nothing may run, got %v", f.calls)
 	}
 }
 
 func TestDeployServiceUnknownTypeRunsNothing(t *testing.T) {
-	calls := stubRunner(t, 0)
+	f := newFakeEnv(t)
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: ecs-go\n")
 
 	res := DeployService(DevEnv, []string{dir}, Options{})
-	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "ecs-go") {
-		t.Fatalf("unknown type must fail clearly, got %v", res[0].Err)
-	}
-	if len(*calls) != 0 {
-		t.Fatalf("nothing may run, got %v", *calls)
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "ecs-go") || len(f.calls) != 0 {
+		t.Fatalf("unknown type must fail clearly and run nothing: %v %v", res[0].Err, f.calls)
 	}
 }
 
-func TestDeployServiceInvalidRollout(t *testing.T) {
-	calls := stubRunner(t, 0)
-	res := DeployService(DevEnv, []string{draftDeployDir(t, "s")}, Options{Rollout: "canary"})
-	if res[0].Err == nil || len(*calls) != 0 {
-		t.Fatalf("invalid rollout must fail before running: %v %v", res[0].Err, *calls)
+func TestDeployServiceNeedsServiceName(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: draft-deploy\n")
+	writeFile(t, filepath.Join(dir, "service.pkl"), "name = \"x\"\n")
+
+	res := DeployService(DevEnv, []string{dir}, Options{})
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "SERVICE_NAME") || len(f.calls) != 0 {
+		t.Fatalf("a missing SERVICE_NAME must fail before any command: %v %v", res[0].Err, f.calls)
 	}
 }
 
-func TestDeployServiceDraftDeployMissingBinary(t *testing.T) {
-	calls := stubRunner(t, 0)
-	lookPath = func(string) (string, error) { return "", errors.New("not found") }
-
-	res := DeployService(DevEnv, []string{draftDeployDir(t, "s")}, Options{})
-	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "devenv") || len(*calls) != 0 {
-		t.Fatalf("missing binary must explain how to get it: %v %v", res[0].Err, *calls)
+func TestDeployFunctionIsRejectedForDraftDeploy(t *testing.T) {
+	f := newFakeEnv(t)
+	err := DeployFunction(DevEnv, draftDeployDir(t), []string{"fn"})
+	if err == nil || !strings.Contains(err.Error(), "whole service") || !strings.Contains(err.Error(), "draft deploy:dev") {
+		t.Fatalf("deploy:func must explain that the service is deployed whole and how, got %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("nothing may run, got %v", f.calls)
 	}
 }
 
-func TestDeployServiceFeatureNeedsBucket(t *testing.T) {
-	calls := stubRunner(t, 0)
-	t.Setenv("DRAFT_DEPLOY_PACKAGE_BUCKET", "")
-
-	res := DeployService(FeatureEnv, []string{draftDeployDir(t, "s")}, Options{})
-	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "DRAFT_DEPLOY_PACKAGE_BUCKET") || len(*calls) != 0 {
-		t.Fatalf("feature without bucket must be rejected: %v %v", res[0].Err, *calls)
+// When `gh workflow run` prints no URL the run is found by its run-name, ignoring older runs and other inputs.
+func TestFindRunFallsBackToTheRunList(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["gh workflow run"] = "Created workflow_dispatch event\n"
+	f.answers["gh run list"] = `[
+	  {"databaseId": 1, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/1", "createdAt": "2026-12-14T08:00:00Z"},
+	  {"databaseId": 2, "displayTitle": "Manual redeploy: (dev) other feat/live", "url": "https://github.com/Drafteame/api/actions/runs/2", "createdAt": "2026-12-14T10:00:05Z"},
+	  {"databaseId": 3, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/3", "createdAt": "2026-12-14T10:00:07Z"}
+	]`
+	url, id := findRun("", "dev", "usertracking", "feat/live", now())
+	if url != "https://github.com/Drafteame/api/actions/runs/3" || id != "3" {
+		t.Fatalf("got %q %q", url, id)
 	}
 }
 
-func TestDeployFunctionDraftDeployInSeries(t *testing.T) {
-	calls := stubRunner(t, 1) // first function fails, the second must still run
-	dir := draftDeployDir(t, "usertracking")
-
-	err := DeployFunction(DevEnv, dir, []string{"fn1", "fn2"}, Options{})
-	if err == nil {
-		t.Fatal("a failed function must fail the command")
+func TestFindRunGivesUpAfterABoundedWait(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["gh run list"] = "[]"
+	if url, _ := findRun("", "dev", "usertracking", "feat/live", now()); url != "" {
+		t.Fatalf("found %q in an empty list", url)
 	}
-	if len(*calls) != 2 {
-		t.Fatalf("want one run per function, got %v", *calls)
-	}
-	for i, fn := range []string{"fn1", "fn2"} {
-		args := (*calls)[i]
-		if args[len(args)-2] != "--function" || args[len(args)-1] != fn {
-			t.Fatalf("run %d must end with --function %s, got %v", i, fn, args)
-		}
-	}
-	if (*calls)[0][14] == (*calls)[1][14] {
-		t.Fatalf("each function needs its own request id: %v", (*calls)[0][14])
+	if f.sleeps != runLookups-1 {
+		t.Fatalf("slept %d times, want %d", f.sleeps, runLookups-1)
 	}
 }
 
-func TestDeployFunctionRejectsProd(t *testing.T) {
-	calls := stubRunner(t, 0)
-	err := DeployFunction(ProdEnv, draftDeployDir(t, "s"), []string{"fn"}, Options{})
-	if err == nil || !strings.Contains(err.Error(), "only by CI") || len(*calls) != 0 {
-		t.Fatalf("prod must be rejected without running: %v %v", err, *calls)
+func TestWatchWithoutAFoundRunIsAnError(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["gh workflow run"] = ""
+	f.answers["gh run list"] = "[]"
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
+	if res[0].Err == nil || len(f.streams) != 0 {
+		t.Fatalf("an unfound run cannot be watched: %v %v", res[0].Err, f.streams)
 	}
 }

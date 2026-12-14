@@ -114,3 +114,28 @@ func toolOf(dir, stage string) (tool, error) {
 	}
 	return toolForType(dir, stage, t)
 }
+
+// deployServiceName returns deploy.envs.SERVICE_NAME of the deploy.yml in dir: the name the CI workflows select a service by
+// (it can differ from the name declared in service.pkl).
+func deployServiceName(dir string) (string, error) {
+	path := filepath.Join(dir, deployFile)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", path, err)
+	}
+
+	var doc struct {
+		Deploy struct {
+			Envs map[string]string `yaml:"envs"`
+		} `yaml:"deploy"`
+	}
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		return "", fmt.Errorf("parsing %s: %w", path, err)
+	}
+
+	name := strings.TrimSpace(doc.Deploy.Envs["SERVICE_NAME"])
+	if name == "" {
+		return "", fmt.Errorf("%s has no deploy.envs.SERVICE_NAME: the workflow selects the service by it", path)
+	}
+	return name, nil
+}

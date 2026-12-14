@@ -22,13 +22,6 @@ type DeployResult struct {
 func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 	results := make([]DeployResult, 0, len(args))
 
-	if err := opts.Validate(); err != nil {
-		for _, arg := range args {
-			results = append(results, DeployResult{Name: arg, Err: err})
-		}
-		return results
-	}
-
 	// The account ID is only needed by Serverless: fetch it on first use.
 	var accountID string
 
@@ -55,10 +48,6 @@ func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 			}
 		}
 
-		if opts.Rollout != "" {
-			log.Warnf("--rollout is ignored for Serverless service %s", svc.Name)
-		}
-
 		err = deployServiceToDir(env, svc.Dir, accountID)
 		results = append(results, DeployResult{Name: arg, Err: err})
 	}
@@ -80,13 +69,7 @@ func deployDraftDeployService(env EnvConfig, svc service, opts Options) error {
 		return nil
 	}
 
-	errs := deployWithDraftDeploy(env, svc, nil, opts)
-	if errs[0] != nil {
-		return errs[0]
-	}
-
-	log.Successf("✓ Deployed: %s", svc.Dir)
-	return nil
+	return dispatchWorkflow(env, svc, opts)
 }
 
 func deployServiceToDir(env EnvConfig, absPath, accountID string) error {

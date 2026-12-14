@@ -1,198 +1,256 @@
 package deploy
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	osexec "os/exec"
-	"os/user"
 	"regexp"
 	"strings"
 	"time"
 
-	"github.com/Drafteame/draft/internal/pkg/exec"
 	"github.com/Drafteame/draft/internal/pkg/log"
 )
 
+// Services deployed with draft-deploy are not deployed from a laptop: the recoverable mode needs a CI run (its run id owns the
+// lease, and a takeover asks GitHub whether that run is still alive). `draft` dispatches the manual redeploy workflow of the
+// api repository for the current branch instead.
 const (
-	draftDeployBin = "draft-deploy"
+	workflowRepo = "Drafteame/api"
+	workflowFile = "deploy_manual_all.yml"
+	// workflowRef is where the workflow file runs from: the workflow validates its own ref (prod needs main) and takes the
+	// branch to deploy as an input.
+	workflowRef = "main"
 
-	defaultStateTable = "draft_deploy_state"
-	envStateTable     = "DRAFT_DEPLOY_STATE_TABLE"
-	envPackageBucket  = "DRAFT_DEPLOY_PACKAGE_BUCKET"
-
-	maxRequestIDLen = 120
-	requestIDHash   = 8
-
-	rolloutDirect  = "direct"
-	rolloutGradual = "gradual"
+	runLookups     = 6
+	runLookupEvery = 5 * time.Second
 )
+
+var runURLPattern = regexp.MustCompile(`https://github\.com/` + regexp.QuoteMeta(workflowRepo) + `/actions/runs/(\d+)`)
 
 // Options are the per-invocation settings of a deploy command.
 type Options struct {
-	// Rollout is passed as-is to draft-deploy (--rollout). Empty keeps its default.
-	// It has no effect on Serverless services.
-	Rollout string
+	// Watch follows the dispatched run with `gh run watch` and ends with its exit code.
+	Watch bool
 }
 
-// Validate checks the options.
-func (o Options) Validate() error {
-	switch o.Rollout {
-	case "", rolloutDirect, rolloutGradual:
-		return nil
-	default:
-		return fmt.Errorf("invalid --rollout %q (use %s or %s)", o.Rollout, rolloutDirect, rolloutGradual)
-	}
+// ExitError carries the exit code a command has to end with.
+type ExitError struct {
+	Code int
+	Err  error
 }
 
-// Seams replaced in tests: nothing here may run the real draft-deploy there.
+func (e *ExitError) Error() string { return e.Err.Error() }
+func (e *ExitError) Unwrap() error { return e.Err }
+
+// Seams replaced in tests: nothing there may run git or gh.
 var (
-	lookPath       = osexec.LookPath
-	runDraftDeploy = func(args []string) error {
-		cmd := osexec.Command(draftDeployBin, args...)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+	// runCmd runs a command and returns its stdout; stderr goes in the error.
+	runCmd = func(name string, args ...string) (string, error) {
+		out, err := osexec.Command(name, args...).Output()
+		if err != nil {
+			var ee *osexec.ExitError
+			if errors.As(err, &ee) {
+				return string(out), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(ee.Stderr)))
+			}
+			return string(out), fmt.Errorf("%s: %w", name, err)
+		}
+		return string(out), nil
+	}
+	// streamCmd runs a command with the terminal as stdin, stdout and stderr.
+	streamCmd = func(name string, args ...string) error {
+		cmd := osexec.Command(name, args...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		return cmd.Run()
 	}
-	now         = time.Now
-	currentUser = func() string {
-		if u, err := user.Current(); err == nil && u.Username != "" {
-			return u.Username
-		}
-		return os.Getenv("USER")
-	}
-	gitShortSHA = func(dir string) string {
-		out, err := exec.Command(fmt.Sprintf("git -C %q rev-parse --short HEAD", dir))
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(out)
-	}
+	sleep = time.Sleep
+	now   = time.Now
 )
 
-// rejectProd refuses a local prod deploy of a draft-deploy service: prod ships
-// only from CI (tag) with a progressive rollout.
+// rejectProd refuses a local prod deploy of a draft-deploy service: prod ships only from CI (tag), with a progressive rollout.
 func rejectProd(env EnvConfig, svc service) error {
 	if svc.Tool == toolDraftDeploy && env.Stage() == "prod" {
 		return fmt.Errorf(
-			"%s is deployed with draft-deploy in prod: prod is deployed only by CI (tag), with a progressive rollout; local prod deploys are not allowed",
+			"%s is deployed with draft-deploy in prod: prod is deployed only by CI (tag), with a progressive rollout; it cannot be deployed from here",
 			svc.Name,
 		)
 	}
 	return nil
 }
 
-// recoveryStore resolves the state table and the package bucket of a stage, as
-// CI does: dev and prod have a default bucket, any other stage (feature) needs
-// DRAFT_DEPLOY_PACKAGE_BUCKET. Without both, draft-deploy runs without its
-// recovery ledger, so they are always passed.
-func recoveryStore(stage string, getenv func(string) string) (table, bucket string, err error) {
-	bucket = getenv(envPackageBucket)
-	if bucket == "" {
-		switch stage {
-		case "dev", "prod":
-			bucket = "draft-deploy-packages-" + stage
-		default:
-			return "", "", fmt.Errorf("no package bucket for stage %q: set %s", stage, envPackageBucket)
-		}
-	}
-	table = getenv(envStateTable)
-	if table == "" {
-		table = defaultStateTable
-	}
-	return table, bucket, nil
-}
-
-var invalidRequestIDChars = regexp.MustCompile(`[^A-Za-z0-9._-]`)
-
-// sanitizeRequestID replaces characters outside [A-Za-z0-9._-] with "-". Over
-// 120 chars it keeps 111 and appends a short hash of the original so distinct
-// inputs stay distinct (same rule as recovery_request_id in backend-ci).
-func sanitizeRequestID(raw string) string {
-	id := invalidRequestIDChars.ReplaceAllString(raw, "-")
-	if len(id) > maxRequestIDLen {
-		sum := sha256.Sum256([]byte(raw))
-		id = id[:maxRequestIDLen-requestIDHash-1] + "-" + hex.EncodeToString(sum[:])[:requestIDHash]
-	}
-	return id
-}
-
-// newRequestID builds the id of one local deploy attempt:
-// local-<user>-<service>-<stage>-<shortsha>-<timestamp>. The timestamp makes it
-// unique per attempt: a local deploy must not resume another one.
-func newRequestID(userName, serviceName, stage, sha string, t time.Time) string {
-	if userName == "" {
-		userName = "unknown"
-	}
-	if sha == "" {
-		sha = "nogit"
-	}
-	raw := fmt.Sprintf("local-%s-%s-%s-%s-%s", userName, serviceName, stage, sha, t.UTC().Format("20060102T150405Z"))
-	return sanitizeRequestID(raw)
-}
-
-// draftDeployArgs builds the draft-deploy command line. function is empty to
-// deploy the whole service.
-func draftDeployArgs(env EnvConfig, dir, bucket, table, requestID, rollout, function string) []string {
-	args := []string{
-		"deploy",
-		"--service-dir", dir,
-		"--stage", env.Stage(),
-		"--profile", env.Profile,
-		"--source", "local",
-		"--state-table", table,
-		"--package-bucket", bucket,
-		"--request-id", requestID,
-	}
-	if rollout != "" {
-		args = append(args, "--rollout", rollout)
-	}
-	if function != "" {
-		args = append(args, "--function", function)
-	}
-	return args
-}
-
-// deployWithDraftDeploy deploys svc with draft-deploy: the whole service when
-// functions is empty, otherwise one draft-deploy run per function, in series (the
-// lease is per service). Output of draft-deploy, errors included, goes to the
-// terminal untouched. Returns one error slot per run (one for a whole service).
-func deployWithDraftDeploy(env EnvConfig, svc service, functions []string, opts Options) []error {
+// rejectFunctions refuses deploy:func for a draft-deploy service: the workflow deploys the whole service.
+func rejectFunctions(env EnvConfig, svc service) error {
 	stage := env.Stage()
+	return fmt.Errorf(
+		"%s is deployed with draft-deploy: deploying single functions is not available; the %q workflow deploys the whole service. "+
+			"Push your branch and run `draft deploy:%s %s`",
+		svc.Name, "Manual redeploy (V2)", stage, svc.Name,
+	)
+}
 
-	if _, err := lookPath(draftDeployBin); err != nil {
-		return []error{fmt.Errorf(
-			"%s not found in PATH: it comes with the devenv of the api repo (run inside `devenv shell`) or install it from Drafteame/draft-deploy",
-			draftDeployBin,
-		)}
-	}
-
-	table, bucket, err := recoveryStore(stage, os.Getenv)
+// preflightBranch checks that the branch the workflow will deploy is the code at hand: the repository is the one the workflow
+// belongs to, nothing tracked is uncommitted and the remote branch is at the local HEAD. It returns the branch.
+func preflightBranch(dir string) (string, error) {
+	remote, err := runCmd("git", "-C", dir, "remote", "get-url", "origin")
 	if err != nil {
-		return []error{err}
+		return "", fmt.Errorf("reading the origin remote of %s: %w", dir, err)
+	}
+	if !isWorkflowRepo(remote) {
+		return "", fmt.Errorf("origin of %s is %s, not %s: the workflow deploys that repository", dir, strings.TrimSpace(remote), workflowRepo)
 	}
 
-	runs := functions
-	if len(runs) == 0 {
-		runs = []string{""}
+	branch, err := runCmd("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("reading the current branch: %w", err)
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" || branch == "HEAD" {
+		return "", fmt.Errorf("HEAD is detached: check out the branch to deploy")
 	}
 
-	sha := gitShortSHA(svc.Dir)
-	errs := make([]error, len(runs))
-	for i, fn := range runs {
-		// One id per attempt, so a failed function is never resumed by the next.
-		name := svc.Name
-		if fn != "" {
-			name += "-" + fn
+	dirty, err := runCmd("git", "-C", dir, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return "", fmt.Errorf("reading the working tree: %w", err)
+	}
+	if strings.TrimSpace(dirty) != "" {
+		return "", fmt.Errorf("the working tree has uncommitted changes: the workflow deploys what is pushed; commit and push them first")
+	}
+
+	local, err := runCmd("git", "-C", dir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("reading HEAD: %w", err)
+	}
+	local = strings.TrimSpace(local)
+
+	remoteHeads, err := runCmd("git", "-C", dir, "ls-remote", "--heads", "origin", "refs/heads/"+branch)
+	if err != nil {
+		return "", fmt.Errorf("reading %s on origin: %w", branch, err)
+	}
+	remoteSHA, _, _ := strings.Cut(strings.TrimSpace(remoteHeads), "\t")
+	switch {
+	case remoteSHA == "":
+		return "", fmt.Errorf("branch %s is not pushed: push it first (git push -u origin %s)", branch, branch)
+	case remoteSHA != local:
+		return "", fmt.Errorf(
+			"HEAD (%s) is not what origin/%s has (%s): there are unpushed commits or the remote moved; push (or pull) first",
+			shortSHA(local), branch, shortSHA(remoteSHA),
+		)
+	}
+	return branch, nil
+}
+
+func isWorkflowRepo(remote string) bool {
+	r := strings.TrimSuffix(strings.TrimSpace(remote), ".git")
+	return strings.HasSuffix(r, "github.com/"+workflowRepo) || strings.HasSuffix(r, "github.com:"+workflowRepo)
+}
+
+func shortSHA(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
+}
+
+// workflowArgs is the `gh workflow run` command line: stage, the branch as version and the SERVICE_NAME, no groups.
+func workflowArgs(stage, branch, serviceName string) []string {
+	return []string{
+		"workflow", "run", workflowFile,
+		"--repo", workflowRepo,
+		"--ref", workflowRef,
+		"-f", "stage=" + stage,
+		"-f", "version=" + branch,
+		"-f", "service=" + serviceName,
+	}
+}
+
+// runTitle is the run-name of the workflow for these inputs.
+func runTitle(stage, serviceName, branch string) string {
+	return fmt.Sprintf("Manual redeploy: (%s) %s %s", stage, serviceName, branch)
+}
+
+// dispatchWorkflow checks the branch, dispatches the workflow, prints the link to the run and, with Watch, follows it.
+func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
+	if err := rejectProd(env, svc); err != nil {
+		return err
+	}
+	serviceName, err := deployServiceName(svc.Dir)
+	if err != nil {
+		return err
+	}
+	branch, err := preflightBranch(svc.Dir)
+	if err != nil {
+		return err
+	}
+
+	stage := env.Stage()
+	log.Infof("Dispatching %s (%s) for %s on %s...", workflowFile, workflowRepo, serviceName, branch)
+	dispatchedAt := now()
+	out, err := runCmd("gh", workflowArgs(stage, branch, serviceName)...)
+	if err != nil {
+		return fmt.Errorf("dispatching the workflow: %w", err)
+	}
+
+	url, id := findRun(out, stage, serviceName, branch, dispatchedAt)
+	if url == "" {
+		log.Warnf("Dispatched, but the run link was not found: see https://github.com/%s/actions/workflows/%s", workflowRepo, workflowFile)
+		if opts.Watch {
+			return errors.New("the dispatched run was not found, so it cannot be watched")
 		}
-		id := newRequestID(currentUser(), name, stage, sha, now())
-		args := draftDeployArgs(env, svc.Dir, bucket, table, id, opts.Rollout, fn)
-		log.Infof("Running: %s %s", draftDeployBin, strings.Join(args, " "))
-		if err := runDraftDeploy(args); err != nil {
-			errs[i] = fmt.Errorf("draft-deploy failed: %w", err)
+		return nil
+	}
+	log.Successf("Run: %s", url)
+
+	if !opts.Watch {
+		return nil
+	}
+	if err := streamCmd("gh", "run", "watch", id, "--repo", workflowRepo, "--exit-status"); err != nil {
+		code := 1
+		var ee *osexec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		}
+		return &ExitError{Code: code, Err: fmt.Errorf("run %s did not succeed: %w", url, err)}
+	}
+	return nil
+}
+
+// findRun returns the URL and id of the dispatched run: the one `gh workflow run` printed, else the newest dispatch of the
+// workflow that has the run-name of these inputs and started after dispatchedAt.
+func findRun(dispatchOutput, stage, serviceName, branch string, dispatchedAt time.Time) (url, id string) {
+	if m := runURLPattern.FindStringSubmatch(dispatchOutput); m != nil {
+		return m[0], m[1]
+	}
+
+	title := runTitle(stage, serviceName, branch)
+	for i := range runLookups {
+		if i > 0 {
+			sleep(runLookupEvery)
+		}
+		out, err := runCmd("gh", "run", "list", "--repo", workflowRepo, "--workflow", workflowFile,
+			"--event", "workflow_dispatch", "--limit", "10", "--json", "databaseId,displayTitle,url,createdAt")
+		if err != nil {
+			continue
+		}
+		var runs []struct {
+			ID        int64     `json:"databaseId"`
+			Title     string    `json:"displayTitle"`
+			URL       string    `json:"url"`
+			CreatedAt time.Time `json:"createdAt"`
+		}
+		if json.Unmarshal([]byte(out), &runs) != nil {
+			continue
+		}
+		best := -1
+		for j, r := range runs {
+			if r.Title == title && !r.CreatedAt.Before(dispatchedAt.Add(-time.Minute)) &&
+				(best < 0 || r.CreatedAt.After(runs[best].CreatedAt)) {
+				best = j
+			}
+		}
+		if best >= 0 {
+			return runs[best].URL, fmt.Sprint(runs[best].ID)
 		}
 	}
-	return errs
+	return "", ""
 }
