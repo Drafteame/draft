@@ -247,8 +247,9 @@ func TestServiceTemplates_DraftDeploy(t *testing.T) {
 
 	project := string(tmpl.PklProject)
 	assert.Contains(t, project, "jumpship@0.7.0")
-	assert.Contains(t, project, "jumpshipshared@0.4.0")
+	assert.Contains(t, project, "jumpshipshared@0.5.0")
 	assert.Contains(t, project, "jumpshiptemplates@0.5.0")
+	assert.NotContains(t, project, "templates/PklProject")
 
 	svc := string(tmpl.ServicePkl)
 	assert.Contains(t, svc, `name = "testsvc"`)

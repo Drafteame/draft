@@ -101,7 +101,7 @@ draft new:service -t=false
 
 With `-l`, `serverless.yml`, `package.json`, `config/sls/` and a `lambda-config.yml` per Lambda are created instead.
 
-Before the first deploy, set the collector config layer version of each stage in `otelConfigLayerVersions` (`service.pkl`): there is no shared layer yet and a stage without a version fails to evaluate. `prod` evaluates once `jumpshipshared` has its account and VPC.
+Before the first deploy, set the collector config layer version of each stage in `otelConfigLayerVersions` (`service.pkl`): there is no shared layer yet and a stage without a version fails to evaluate.
 
 ---
 
