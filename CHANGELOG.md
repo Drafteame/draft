@@ -1,3 +1,9 @@
+## v1.33.0 (2026-12-15)
+
+
+- chore(ci): update vendor hash for version 1.33.0
+- feat(deploy): sls deploy parity with the api scripts and scaffold for draft-deploy [DEV-1064] [DEV-1145] (#234)
+
 ## v1.32.0 (2026-12-15)
 
 
