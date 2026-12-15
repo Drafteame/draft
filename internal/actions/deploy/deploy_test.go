@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	osexec "os/exec"
@@ -471,6 +472,8 @@ func TestBotActorIsReplacedByThePullRequest(t *testing.T) {
 	}{
 		{"bot with a pull request", bot, "https://github.com/Drafteame/api/pull/13031 ana\n", nil,
 			"usertracking in dev is running main (https://github.com/Drafteame/api/pull/13031 by ana), deployed 10 min ago", false},
+		{"bot PR by a bot, the requester is named", bot, "https://github.com/Drafteame/api/pull/13035 EzeMilone\n", nil,
+			"usertracking in dev is running main (https://github.com/Drafteame/api/pull/13035 by EzeMilone), deployed 10 min ago", false},
 		{"bot without a pull request", bot, "null null\n", nil,
 			"usertracking in dev is running main from aviator-app[bot], deployed 10 min ago", false},
 		{"bot and gh fails", bot, "", errors.New("gh: not logged in"),
@@ -506,6 +509,46 @@ func TestBotActorIsReplacedByThePullRequest(t *testing.T) {
 				t.Fatalf("the pull request must not be looked up: %v", f.calls)
 			}
 		})
+	}
+}
+
+// The filter runs inside `gh api --jq`; jq reads the same program, so it is tested on sample pulls (skipped without jq).
+func TestPullRequestFilterPicksThePersonBehindTheBot(t *testing.T) {
+	jq, err := osexec.LookPath("jq")
+	if err != nil {
+		t.Skip("jq is not installed")
+	}
+	pull := func(author, body string, assignees ...string) string {
+		var as []string
+		for _, a := range assignees {
+			as = append(as, `{"login":"`+a+`"}`)
+		}
+		b, _ := json.Marshal(body)
+		return `[{"html_url":"https://github.com/Drafteame/api/pull/13035","user":{"login":"` + author + `"},"body":` + string(b) +
+			`,"assignees":[` + strings.Join(as, ",") + `]}]`
+	}
+	const url = "https://github.com/Drafteame/api/pull/13035 "
+	tests := []struct {
+		name, input, want string
+	}{
+		{"bot with Solicitado por", pull("drafter-engineer[bot]", "Solicitado por: @EzeMilone\n\n## Description", "carla"), url + "EzeMilone"},
+		{"bot with Solicitado por and CRLF", pull("drafter-engineer[bot]", "x\r\nSolicitado por: @EzeMilone\r\n"), url + "EzeMilone"},
+		{"bot with an assignee and no line", pull("drafter-engineer[bot]", "no requester here", "carla", "zed"), url + "carla"},
+		{"bot with nothing else", pull("drafter-engineer[bot]", ""), url + "drafter-engineer[bot]"},
+		{"bot with a null body", `[{"html_url":"https://github.com/Drafteame/api/pull/13035","user":{"login":"x[bot]"},"body":null,"assignees":[]}]`, url + "x[bot]"},
+		{"human author", pull("ana", "Solicitado por: @EzeMilone", "carla"), url + "ana"},
+		{"no pull request", `[]`, "null null"},
+	}
+	for _, tt := range tests {
+		cmd := osexec.Command(jq, "-r", pullRequestFilter)
+		cmd.Stdin = strings.NewReader(tt.input)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: jq: %v: %s", tt.name, err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 
