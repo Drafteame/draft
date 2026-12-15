@@ -3,13 +3,10 @@ package deploy
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
-	"github.com/Drafteame/draft/internal/pkg/aws"
-	"github.com/Drafteame/draft/internal/pkg/exec"
 	"github.com/Drafteame/draft/internal/pkg/files"
 	"github.com/Drafteame/draft/internal/pkg/log"
 )
@@ -43,17 +40,24 @@ func DeployFunction(env EnvConfig, serviceArg string, functionNames []string) er
 	stage := env.Stage()
 
 	log.Info("Fetching AWS Account ID...")
-	accountID, err := aws.GetAccountID(env.Profile)
+	accountID, err := getAccountID(env.Profile)
 	if err != nil {
 		return fmt.Errorf("failed to get AWS account ID: %w", err)
 	}
 
-	if files.Exists(filepath.Join(absPath, "package.json")) {
-		log.Info("Installing dependencies...")
-		installScript := fmt.Sprintf("cd %q && npm install", absPath)
-		if _, err := exec.Command(installScript, exec.WithStdout(os.Stdout), exec.WithStderr(os.Stderr)); err != nil {
-			return fmt.Errorf("npm install failed: %w", err)
+	log.Info("Installing dependencies...")
+	if err := installDependencies(absPath); err != nil {
+		return err
+	}
+
+	pkl := usesPkl(absPath)
+	configFlag := ""
+	if pkl {
+		log.Infof("Found %s, rendering to JSON...", serverlessPklFile)
+		if err := renderPkl(absPath, stage); err != nil {
+			return err
 		}
+		configFlag = " --config " + serverlessJSONFile
 	}
 
 	syncSecretsDry := "false"
@@ -68,15 +72,14 @@ func DeployFunction(env EnvConfig, serviceArg string, functionNames []string) er
 
 	log.Info("Packaging service...")
 	packageScript := fmt.Sprintf(
-		`cd %q && env STAGE=%s AWS_ACCOUNT=%s SLS_SYNC_SECRETS_DRY=%s ./node_modules/.bin/sls package --stage %s --verbose --aws-profile %s`,
-		absPath, stage, accountID, syncSecretsDry, stage, env.Profile,
+		`cd %q && env STAGE=%s AWS_ACCOUNT=%s SLS_SYNC_SECRETS_DRY=%s ./node_modules/.bin/sls package --stage %s --verbose --aws-profile %s%s`,
+		absPath, stage, accountID, syncSecretsDry, stage, env.Profile, configFlag,
 	)
-	if _, err := exec.Command(packageScript, exec.WithStdout(os.Stdout), exec.WithStderr(os.Stderr)); err != nil {
+	if err := shellStream(packageScript); err != nil {
 		return fmt.Errorf("sls package failed: %w", err)
 	}
 
-	slsFile := filepath.Join(absPath, "serverless.yml")
-	serviceName, err := parseServiceName(slsFile)
+	serviceName, err := serverlessServiceName(absPath, pkl)
 	if err != nil {
 		return err
 	}
@@ -130,14 +133,8 @@ func deployOneFunction(env EnvConfig, absPath, serviceName, stage, functionName 
 		return fmt.Errorf(".bin/%s.zip not found — check that the function name matches serverless.yml", functionName)
 	}
 
-	log.Info("Updating Lambda code...")
-	updateScript := fmt.Sprintf(
-		`aws lambda update-function-code --function-name %q --zip-file "fileb://%s" --profile %s --region %s --output json`,
-		fullLambdaName, zipFile, env.Profile, deployRegion,
-	)
-	out, err := exec.Command(updateScript)
-	if err != nil {
-		return fmt.Errorf("lambda update failed: %w\n%s", err, out)
+	if err := updateCodeFromS3(env, serviceName, stage, functionName, fullLambdaName, zipFile); err != nil {
+		return err
 	}
 
 	log.Info("Waiting for Lambda update to complete...")
@@ -145,7 +142,7 @@ func deployOneFunction(env EnvConfig, absPath, serviceName, stage, functionName 
 		`aws lambda wait function-updated --function-name %q --profile %s --region %s`,
 		fullLambdaName, env.Profile, deployRegion,
 	)
-	if out, err := exec.Command(waitScript); err != nil {
+	if out, err := shell(waitScript); err != nil {
 		return fmt.Errorf("lambda wait failed: %w\n%s", err, out)
 	}
 
@@ -154,7 +151,7 @@ func deployOneFunction(env EnvConfig, absPath, serviceName, stage, functionName 
 		`aws lambda publish-version --function-name %q --profile %s --region %s --output json`,
 		fullLambdaName, env.Profile, deployRegion,
 	)
-	publishOut, err := exec.Command(publishScript)
+	publishOut, err := shell(publishScript)
 	if err != nil {
 		return fmt.Errorf("lambda publish-version failed: %w\n%s", err, publishOut)
 	}
@@ -171,7 +168,7 @@ func deployOneFunction(env EnvConfig, absPath, serviceName, stage, functionName 
 		`aws lambda list-aliases --function-name %q --profile %s --region %s --output json`,
 		fullLambdaName, env.Profile, deployRegion,
 	)
-	listOut, err := exec.Command(listAliasesScript)
+	listOut, err := shell(listAliasesScript)
 	if err != nil {
 		return fmt.Errorf("lambda list-aliases failed: %w\n%s", err, listOut)
 	}
@@ -201,7 +198,7 @@ func deployOneFunction(env EnvConfig, absPath, serviceName, stage, functionName 
 		`aws lambda update-alias --function-name %q --name %s --function-version %s --profile %s --region %s`,
 		fullLambdaName, aliasName, publishResult.Version, env.Profile, deployRegion,
 	)
-	if out, err := exec.Command(updateAliasScript); err != nil {
+	if out, err := shell(updateAliasScript); err != nil {
 		return fmt.Errorf("lambda update-alias failed: %w\n%s", err, out)
 	}
 
@@ -224,4 +221,50 @@ func parseServiceName(slsFile string) (string, error) {
 	}
 
 	return "", fmt.Errorf("could not find 'service:' field in serverless.yml")
+}
+
+// updateCodeFromS3 uploads the zip to the deployment bucket of the Serverless stack,
+// updates the function code from there and removes the object. The inline upload
+// (--zip-file) fails with large packages.
+func updateCodeFromS3(env EnvConfig, serviceName, stage, functionName, fullLambdaName, zipFile string) error {
+	log.Info("Resolving deployment bucket...")
+	bucketScript := fmt.Sprintf(
+		`aws cloudformation describe-stack-resource --stack-name %q --logical-resource-id ServerlessDeploymentBucket --query 'StackResourceDetail.PhysicalResourceId' --output text --profile %s --region %s`,
+		serviceName+"-"+stage, env.Profile, deployRegion,
+	)
+	bucketOut, err := shell(bucketScript)
+	if err != nil {
+		return fmt.Errorf("failed to resolve deployment bucket for stack %s-%s: %w\n%s", serviceName, stage, err, bucketOut)
+	}
+	bucket := strings.TrimSpace(bucketOut)
+	if bucket == "" {
+		return fmt.Errorf("deployment bucket of stack %s-%s is empty", serviceName, stage)
+	}
+
+	key := fmt.Sprintf("manual-deploy/%s/%s.zip", functionName, now().UTC().Format("20060102T150405Z"))
+	uri := fmt.Sprintf("s3://%s/%s", bucket, key)
+
+	log.Infof("Uploading to %s", uri)
+	cpScript := fmt.Sprintf(`aws s3 cp %q %q --profile %s --region %s`, zipFile, uri, env.Profile, deployRegion)
+	if out, err := shell(cpScript); err != nil {
+		return fmt.Errorf("s3 upload failed: %w\n%s", err, out)
+	}
+
+	log.Info("Updating Lambda code...")
+	updateScript := fmt.Sprintf(
+		`aws lambda update-function-code --function-name %q --s3-bucket %q --s3-key %q --profile %s --region %s --output json`,
+		fullLambdaName, bucket, key, env.Profile, deployRegion,
+	)
+	updateOut, updateErr := shell(updateScript)
+
+	// Lambda copies the code on update: the object is no longer needed, whatever the result.
+	rmScript := fmt.Sprintf(`aws s3 rm %q --profile %s --region %s`, uri, env.Profile, deployRegion)
+	if _, err := shell(rmScript); err != nil {
+		log.Warnf("Failed to delete %s, remove it manually", uri)
+	}
+
+	if updateErr != nil {
+		return fmt.Errorf("lambda update failed: %w\n%s", updateErr, updateOut)
+	}
+	return nil
 }

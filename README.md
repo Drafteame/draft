@@ -448,6 +448,11 @@ Before dispatching, `draft` reads (read only, `draft-deploy status --json` with 
 - `deploy:func` of a draft-deploy service is refused: the workflow deploys the whole service. Use `draft deploy:<stage> <service>`.
 - `deploy:prod` of a draft-deploy service is refused: prod is deployed only by CI (tag), with a progressive rollout. Serverless services keep their current prod behavior.
 
+Serverless services (`deploy:<stage>` and `deploy:func:<stage>`):
+- Dependencies are installed with `pnpm install` when the service has a `pnpm-lock.yaml`, with `npm install` otherwise (skipped without `package.json`).
+- With `serverless.pkl` and `PklProject`, `STAGE=<stage> pkl eval -f json -o serverless.json --project-dir . serverless.pkl` renders the config and sls runs with `--config serverless.json`. Without them, `serverless.yml` is used as before.
+- `deploy:func` uploads the zip to the `ServerlessDeploymentBucket` of the stack (`<service>-<stage>`) under `manual-deploy/<function>/<timestamp>.zip`, updates the function from S3, deletes the object and waits for `function-updated` before publishing the version and moving the alias.
+
 ---
 
 ### Local Development

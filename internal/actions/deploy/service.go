@@ -2,11 +2,8 @@ package deploy
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 
-	"github.com/Drafteame/draft/internal/pkg/aws"
-	"github.com/Drafteame/draft/internal/pkg/exec"
 	"github.com/Drafteame/draft/internal/pkg/files"
 	"github.com/Drafteame/draft/internal/pkg/log"
 )
@@ -46,7 +43,7 @@ func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 
 		if accountID == "" {
 			log.Info("Fetching AWS Account ID...")
-			accountID, err = aws.GetAccountID(env.Profile)
+			accountID, err = getAccountID(env.Profile)
 			if err != nil {
 				results = append(results, DeployResult{Name: arg, Err: fmt.Errorf("failed to get AWS account ID: %w", err)})
 				continue
@@ -98,17 +95,55 @@ func deployServiceToDir(env EnvConfig, absPath, accountID string) error {
 		syncSecretsDry = "true"
 	}
 
-	script := fmt.Sprintf(
-		`cd %q && npm install && env STAGE=%s AWS_ACCOUNT=%s SLS_PARAMS=%q SLS_SYNC_SECRETS_DRY=%s npm run deploy`,
-		absPath, stage, accountID, slsParams, syncSecretsDry,
-	)
-
-	_, err = exec.Command(script, exec.WithStdout(os.Stdout), exec.WithStderr(os.Stderr))
+	if usesPkl(absPath) {
+		err = deployPklService(env, absPath, accountID, syncSecretsDry)
+	} else {
+		err = deployYmlService(absPath, stage, accountID, slsParams, syncSecretsDry)
+	}
 	if err != nil {
-		return fmt.Errorf("deploy failed: %w", err)
+		return err
 	}
 
 	log.Successf("✓ Deployed: %s", absPath)
+	return nil
+}
+
+// deployYmlService installs the dependencies and runs the deploy script of the
+// service, which calls sls with serverless.yml.
+func deployYmlService(absPath, stage, accountID, slsParams, syncSecretsDry string) error {
+	if err := installDependencies(absPath); err != nil {
+		return err
+	}
+	script := fmt.Sprintf(
+		`cd %q && env STAGE=%s AWS_ACCOUNT=%s SLS_PARAMS=%q SLS_SYNC_SECRETS_DRY=%s npm run deploy`,
+		absPath, stage, accountID, slsParams, syncSecretsDry,
+	)
+	if err := shellStream(script); err != nil {
+		return fmt.Errorf("deploy failed: %w", err)
+	}
+	return nil
+}
+
+// deployPklService installs the dependencies, renders serverless.pkl to
+// serverless.json and deploys it with sls.
+func deployPklService(env EnvConfig, absPath, accountID, syncSecretsDry string) error {
+	if err := installDependencies(absPath); err != nil {
+		return err
+	}
+	stage := env.Stage()
+	if err := renderPkl(absPath, stage); err != nil {
+		return err
+	}
+	script := fmt.Sprintf(
+		`cd %q && env STAGE=%s AWS_ACCOUNT=%s SLS_SYNC_SECRETS_DRY=%s ./node_modules/.bin/sls deploy --stage %s --verbose --aws-profile %s --region %s --config %s`,
+		absPath, stage, accountID, syncSecretsDry, stage, env.Profile, deployRegion, serverlessJSONFile,
+	)
+	if env.ExtraSLSParams != "" {
+		script += " " + env.ExtraSLSParams
+	}
+	if err := shellStream(script); err != nil {
+		return fmt.Errorf("deploy failed: %w", err)
+	}
 	return nil
 }
 
@@ -123,6 +158,9 @@ func validateServiceDir(svc service) (skip bool, err error) {
 	file := serverlessFile
 	if svc.Tool == toolDraftDeploy {
 		file = pklServiceFile
+	}
+	if svc.Tool == toolServerless && usesPkl(svc.Dir) {
+		return false, nil
 	}
 	if !files.Exists(filepath.Join(svc.Dir, file)) {
 		return false, fmt.Errorf("%s not found in %s", file, svc.Dir)
