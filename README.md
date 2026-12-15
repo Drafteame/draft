@@ -100,7 +100,7 @@ draft new:service -t=false
 - `cmd/` - Initial Lambda function with its `lambda-config.pkl`
 - `deps.go` - Dependency injection setup
 
-With `-l`, `serverless.yml`, `package.json`, `config/sls/` and a `lambda-config.yml` per Lambda are created instead.
+With `-l`, `serverless.yml`, `package.json` (installed with pnpm), `pnpm-workspace.yaml` (security `overrides`, denied dependency build scripts), `config/sls/` and a `lambda-config.yml` per Lambda are created instead.
 
 Before the first deploy, set the collector config layer version of each stage in `otelConfigLayerVersions` (`service.pkl`): there is no shared layer yet and a stage without a version fails to evaluate.
 
