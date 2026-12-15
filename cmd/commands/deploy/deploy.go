@@ -68,7 +68,7 @@ The tool is chosen from deploy.type in the service deploy.yml, for this stage
                                   Before dispatching it reads, from draft-deploy status (read only),
                                   who has the service live. If it was deployed or rolled back by
                                   someone else (or from another branch) in the last 2 hours it asks
-                                  "¿Pisar? [y/N]"; --yes skips the question. --safe dispatches with
+                                  "Overwrite? [y/N]"; --yes skips the question. --safe dispatches with
                                   deploy_mode=safe (dev watches CloudWatch 60 s after 100%% and rolls back on an error).
 Any other value is an error and nothing is deployed.
 

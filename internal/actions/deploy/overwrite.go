@@ -48,7 +48,7 @@ var ask = func(question string) (string, error) {
 
 func yes(answer string) bool {
 	a := strings.ToLower(strings.TrimSpace(answer))
-	return a == "y" || a == "yes" || a == "s" || a == "si" || a == "sí"
+	return a == "y" || a == "yes"
 }
 
 func parseTime(s *string) (time.Time, bool) {
@@ -90,7 +90,7 @@ func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) e
 	st, err := readLive(env, serviceName)
 	if err != nil {
 		log.Warnf("Could not read who has %s live in %s: %v", serviceName, stage, err)
-		return decline(ask(fmt.Sprintf("No se pudo leer el estado de %s en %s. ¿Pisar? [y/N]", serviceName, stage)))
+		return decline(ask(fmt.Sprintf("Could not read the status of %s in %s. Overwrite? [y/N]", serviceName, stage)))
 	}
 	if !st.Registered || st.Live == nil {
 		return nil
@@ -116,26 +116,26 @@ func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) e
 		return nil
 	}
 
-	what := "una rama desconocida"
+	what := "an unknown branch"
 	if liveBranch != "" {
 		what = liveBranch
 	}
-	who := "un actor desconocido"
+	who := "an unknown actor"
 	if actor != "" {
 		who = actor
 	}
-	msg := fmt.Sprintf("%s en %s corre %s de %s", serviceName, stage, what, who)
+	msg := fmt.Sprintf("%s in %s is running %s from %s", serviceName, stage, what, who)
 	if hasDeploy {
-		msg += fmt.Sprintf(", deployado hace %d min", minutesAgo(deployedAt))
+		msg += fmt.Sprintf(", deployed %d min ago", minutesAgo(deployedAt))
 	}
 	if recentRollback {
 		if by := deref(live.RolledBackBy); by != "" {
-			msg += fmt.Sprintf(", revertido por %s hace %d min", by, minutesAgo(rolledAt))
+			msg += fmt.Sprintf(", rolled back by %s %d min ago", by, minutesAgo(rolledAt))
 		} else {
-			msg += fmt.Sprintf(", revertido automáticamente hace %d min", minutesAgo(rolledAt))
+			msg += fmt.Sprintf(", rolled back automatically %d min ago", minutesAgo(rolledAt))
 		}
 	}
-	return decline(ask(msg + ". ¿Pisar? [y/N]"))
+	return decline(ask(msg + ". Overwrite? [y/N]"))
 }
 
 func decline(answer string, err error) error {

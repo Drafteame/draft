@@ -503,21 +503,21 @@ func TestOverwriteQuestion(t *testing.T) {
 		wantDisp bool
 	}{
 		{"another actor, recent", liveJSON("ana", "feat/live", "2026-12-14T09:30:00Z", "", ""), "y",
-			"usertracking en dev corre feat/live de ana, deployado hace 30 min. ¿Pisar? [y/N]", true},
+			"usertracking in dev is running feat/live from ana, deployed 30 min ago. Overwrite? [y/N]", true},
 		{"another actor, declined", liveJSON("ana", "feat/live", "2026-12-14T09:30:00Z", "", ""), "",
-			"¿Pisar? [y/N]", false},
+			"Overwrite? [y/N]", false},
 		{"my own deploy of this branch", liveJSON("nico", "feat/live", "2026-12-14T09:30:00Z", "", ""), "", "", true},
 		{"same actor, another branch", liveJSON("nico", "feat/other", "2026-12-14T09:30:00Z", "", ""), "y",
-			"corre feat/other de nico", true},
+			"is running feat/other from nico", true},
 		{"another actor but old", liveJSON("ana", "feat/live", "2026-12-14T07:00:00Z", "", ""), "", "", true},
 		{"restored release is old but the rollback is recent", liveJSON("nico", "feat/live", "2026-12-14T03:00:00Z", "2026-12-14T09:50:00Z", "ana"), "y",
-			"revertido por ana hace 10 min", true},
+			"rolled back by ana 10 min ago", true},
 		{"rolled back by the run itself", liveJSON("nico", "feat/live", "2026-12-14T03:00:00Z", "2026-12-14T09:50:00Z", ""), "y",
-			"revertido automáticamente hace 10 min", true},
+			"rolled back automatically 10 min ago", true},
 		{"not registered", `{"registered":false}`, "", "", true},
 		{"no live release", `{"registered":true,"live":null}`, "", "", true},
 		{"unknown actor and branch", liveJSON("", "", "2026-12-14T09:30:00Z", "", ""), "y",
-			"corre una rama desconocida de un actor desconocido", true},
+			"is running an unknown branch from an unknown actor", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -563,7 +563,7 @@ func TestStatusFailureWarnsAndAsksAnyway(t *testing.T) {
 		f.fail["draft-deploy status"] = errors.New("executable file not found")
 		f.reply = reply
 		res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{})
-		if len(f.questions) != 1 || !strings.Contains(f.questions[0], "No se pudo leer el estado") {
+		if len(f.questions) != 1 || !strings.Contains(f.questions[0], "Could not read the status") {
 			t.Fatalf("questions = %v", f.questions)
 		}
 		if reply == "y" && (res[0].Err != nil || len(f.dispatched()) != 1) {
