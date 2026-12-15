@@ -1,0 +1,168 @@
+/// draft-deploy service configuration for {{ .NormalizedServiceName }}.
+///
+/// Render: STAGE=dev pkl eval -f json --project-dir {{ .ServicePath }} {{ .ServicePath }}/service.pkl
+amends "@jumpshiptemplates/service.pkl"
+
+import "@jumpship/httpapi.pkl" as httpApiPkg
+import "@jumpship/resources.pkl" as resourcesPkg
+import "@jumpshipshared/environment.pkl" as env
+import "@jumpshipshared/layers.pkl" as layersPkg
+import "@jumpshipshared/roles.pkl" as roles
+import "@jumpshipshared/vpc.pkl" as vpcConfig
+
+import* "cmd/**/lambda-config.pkl" as funcs
+
+local stg = stage
+/// A stage without an account (prod, for now) fails here with an explicit error.
+local account = roles.account(stg)
+
+/// Collector config layer (`/opt/collector.yaml`). Layer versions are per
+/// account and there is no shared layer yet (DEV-952 never published it): a
+/// stage with no entry fails to evaluate. Add the published version of each stage.
+local otelConfigLayerVersions = new Mapping<String, Int> {
+  // ["dev"] = 1
+}
+local otelConfigLayerVersion =
+  otelConfigLayerVersions.getOrNull(stg)
+    ?? throw("service.pkl: no collector config layer version for stage \(stg): layer versions are per account; add it to otelConfigLayerVersions")
+
+/// Custom domain of the HTTP API per stage. API Gateway only receives the
+/// `api-origin` host: `api.<stage>.draftea.com` is a CloudFront alias in front of
+/// it. A stage with no entry (feature, not decided yet) gets no mapping.
+local httpDomains = new Mapping<String, String> {
+  ["dev"] = "api-origin.dev.draftea.com"
+  ["prod"] = "api-origin.draftea.com"
+}
+/// Path under the custom domain the service answers on.
+local httpMappingKey = "{{ if .DomainPath }}{{ .DomainPath }}{{ else }}{{ .NormalizedServiceName }}{{ end }}"
+
+name = "{{ .NormalizedServiceName }}"
+role = "arn:aws:iam::\(account):role/\(module.name)-\(stg)-lambda"
+observability = "otel"
+buildTags = "lambda.norpc,otel"
+
+vpc = vpcConfig.forStage(stg)
+
+/// The global set of `jumpshipshared` plus what is specific to the service.
+environment = (env.values(stg)) {
+  ["APP_NAME"] = module.name
+  ["CORS"] = "true"
+  ["API_KEY"] = "ssm:/service/auth/\(stg)/API_KEY"
+  ["DEBUG"] = if (stg == "feature") "true" else "false"
+  ["OTEL_TRACES_SAMPLE_RATE"] = "1.0"
+}
+
+tags = new Mapping {
+  ["service"] = module.name
+  ["env"] = stg
+}
+
+local function allow(actions: List<String>, resources: List<String>): Mapping<String, Any> = new {
+  ["Effect"] = "Allow"
+  ["Action"] = actions.toListing()
+  ["Resource"] = resources.toListing()
+}
+
+/// The role is created and reconciled by draft-deploy: `<service>-<stage>-lambda`.
+resources = new resourcesPkg.Resources {
+  role = new resourcesPkg.Role {
+    resource = new resourcesPkg.ResourceSpec {
+      managedBy = "draft-deploy"
+      name = "lambda"
+    }
+    trustServices = new Listing { "lambda.amazonaws.com" }
+    policyNames = new Listing { "lambda-role"; "vpc-access" }
+  }
+  policies = new Mapping {
+    ["lambda-role"] = new resourcesPkg.Policy {
+      document = new Mapping {
+        ["Version"] = "2012-10-17"
+        ["Statement"] = new Listing {
+          allow(List("lambda:InvokeFunction", "logs:*"), List("*"))
+          allow(List("sqs:*"), List("*"))
+          allow(List("events:PutRule", "events:PutEvents"), List("*"))
+          allow(List("secretsmanager:*"), List("*"))
+          allow(List("appconfig:*"), List("*"))
+          allow(List("ssm:GetParameter"), List("*"))
+          allow(List("s3:*"), List("*"))
+          allow(List("sns:*"), List("*"))
+          allow(List("scheduler:CreateSchedule", "scheduler:DeleteSchedule"), List("*"))
+          (allow(List("iam:PassRole"), List("arn:aws:iam::*:role/SchedulerToSQSRole-\(stg)"))) {
+            ["Condition"] = new Mapping {
+              ["StringEquals"] = new Mapping { ["iam:PassedToService"] = "scheduler.amazonaws.com" }
+            }
+          }
+          allow(List("rds-db:connect"), List("*"))
+          allow(List("dynamodb:*"), List("*"))
+          allow(List("cognito-idp:AdminUserGlobalSignOut", "cognito-idp:AdminGetUser"), List("*"))
+          allow(List("aoss:APIAccessAll"), List("*"))
+          // Global by design: the trust policy of the dev role only allows the feature account, so this is a no-op in dev and prod.
+          allow(
+            List("sts:AssumeRole"),
+            List(
+              "arn:aws:iam::776658659836:role/opensearch-cross-account-load-test",
+              "arn:aws:iam::776658659836:role/dev-shared-dynamo-access"
+            )
+          )
+          allow(
+            List(
+              "kinesis:GetRecords",
+              "kinesis:GetShardIterator",
+              "kinesis:DescribeStream",
+              "kinesis:DescribeStreamSummary",
+              "kinesis:ListShards",
+              "kinesis:ListStreams"
+            ),
+            List("arn:aws:kinesis:*:*:stream/igaming-*-\(stg)")
+          )
+        }
+      }
+    }
+    // What AWSLambdaVPCAccessExecutionRole grants: draft-deploy creates the role without managed policies.
+    ["vpc-access"] = new resourcesPkg.Policy {
+      document = new Mapping {
+        ["Version"] = "2012-10-17"
+        ["Statement"] = new Listing {
+          allow(
+            List(
+              "ec2:CreateNetworkInterface",
+              "ec2:DescribeNetworkInterfaces",
+              "ec2:DeleteNetworkInterface",
+              "ec2:AssignPrivateIpAddresses",
+              "ec2:UnassignPrivateIpAddresses"
+            ),
+            List("*")
+          )
+        }
+      }
+    }
+  }
+{{- if .CustomDomain }}
+  httpApi = new resourcesPkg.ResourceSpec {
+    managedBy = "draft-deploy"
+    name = module.name
+  }
+{{- end }}
+  {{ .NextPklResourceTag }}
+}
+{{ if .CustomDomain }}
+/// The HTTP API is created by draft-deploy; routes come from the httpApi events of each lambda-config.pkl.
+httpApi = new httpApiPkg.HttpApi {
+  domainName = httpDomains.getOrNull(stg)
+  mappingKey = if (httpDomains.getOrNull(stg) != null) httpMappingKey else null
+  stage = "$default"
+  metrics = true
+}
+{{ end }}
+{{ .NextPklHTTPAPITag }}
+
+functions = new Mapping {
+  for (_, m in funcs) {
+    ...m.func
+  }
+}
+
+layers = new Listing {
+  "arn:aws:lambda:us-east-2:\(account):layer:\(module.name)-\(stg)-otel-collector-config:\(otelConfigLayerVersion)"
+  ...layersPkg.otelLayers(stg)
+}

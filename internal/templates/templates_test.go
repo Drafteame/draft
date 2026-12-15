@@ -41,6 +41,8 @@ func baseLambdaInput(lambdaType string) dtos.LambdaInput {
 
 func baseServiceInput() dtos.ServiceInput {
 	return dtos.ServiceInput{
+		NextPklResourceTag:    data.NextPklResourceTag,
+		NextPklHTTPAPITag:     data.NextPklHTTPAPITag,
 		PackageName:           "github.com/Drafteame/api",
 		ServiceName:           "testsvc",
 		NormalizedServiceName: "testsvc",
@@ -213,6 +215,105 @@ func TestServiceTemplates_WithCustomDomain(t *testing.T) {
 	require.NoError(t, err)
 
 	assertYAMLSyntax(t, "serverless.yml", tmpl.ServerlessYAML)
+}
+
+// =============================================================================
+// Service templates — draft-deploy
+// =============================================================================
+
+func draftDeployServiceInput() dtos.ServiceInput {
+	input := baseServiceInput()
+	input.ServiceFramework = templates.FrameworkDraftDeploy
+
+	return input
+}
+
+func TestServiceTemplates_DraftDeploy(t *testing.T) {
+	tmpl, err := templates.NewServiceTemplates(draftDeployServiceInput())
+	require.NoError(t, err)
+
+	// No Serverless artifacts.
+	assert.Empty(t, tmpl.ServerlessYAML)
+	assert.Empty(t, tmpl.PackageJSON)
+	assert.Empty(t, tmpl.Config.Sls.EnvironmentYAML)
+
+	assertYAMLSyntax(t, "deploy.yml", tmpl.DeployYAML)
+	assertGoSyntax(t, "deps.go", tmpl.DepsGo)
+
+	deploy := string(tmpl.DeployYAML)
+	assert.Contains(t, deploy, "type: draft-deploy")
+	assert.Contains(t, deploy, "SERVICE_NAME: testsvc")
+	assert.Contains(t, deploy, "feature: true")
+
+	project := string(tmpl.PklProject)
+	assert.Contains(t, project, "jumpship@0.7.0")
+	assert.Contains(t, project, "jumpshipshared@0.5.0")
+	assert.Contains(t, project, "jumpshiptemplates@0.5.0")
+	assert.NotContains(t, project, "templates/PklProject")
+
+	svc := string(tmpl.ServicePkl)
+	assert.Contains(t, svc, `name = "testsvc"`)
+	assert.Contains(t, svc, `amends "@jumpshiptemplates/service.pkl"`)
+	assert.Contains(t, svc, `managedBy = "draft-deploy"`)
+	assert.Contains(t, svc, `"lambda.amazonaws.com"`)
+	assert.Contains(t, svc, "AWSLambdaVPCAccessExecutionRole")
+	assert.Contains(t, svc, "otelConfigLayerVersions")
+	assert.Contains(t, svc, "api-origin.dev.draftea.com")
+	assert.Contains(t, svc, data.NextPklResourceTag)
+	assert.Contains(t, svc, data.NextPklHTTPAPITag)
+
+	// No custom domain: no HTTP API until an HTTP lambda is added.
+	assert.NotContains(t, svc, "httpApi = new")
+	assert.Contains(t, svc, `httpMappingKey = "testsvc"`)
+}
+
+func TestServiceTemplates_DraftDeployWithCustomDomain(t *testing.T) {
+	input := draftDeployServiceInput()
+	input.CustomDomain = true
+	input.DomainPath = "api/v1"
+
+	tmpl, err := templates.NewServiceTemplates(input)
+	require.NoError(t, err)
+
+	svc := string(tmpl.ServicePkl)
+	assert.Contains(t, svc, "httpApi = new resourcesPkg.ResourceSpec")
+	assert.Contains(t, svc, "httpApi = new httpApiPkg.HttpApi")
+	assert.Contains(t, svc, `httpMappingKey = "api/v1"`)
+	assert.NotContains(t, svc, "apiId")
+}
+
+func TestLambdaConfigPkl(t *testing.T) {
+	tests := []struct {
+		lambdaType string
+		contains   []string
+	}{
+		{"plain", []string{"events = new Listing {}"}},
+		{"http", []string{"fn.HttpApiEvent", `path = "/test"`, `method = "GET"`}},
+		{"sqs", []string{"fn.SqsEvent", `arn = "arn:aws:sqs:us-east-2:123456789012:test-queue"`}},
+		{"snssqs", []string{"fn.SqsEvent"}},
+		{"cron", []string{"fn.ScheduleEvent", `rate = "rate(1 hour)"`}},
+		{"custom", []string{"fn.EventBridgeEvent"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.lambdaType, func(t *testing.T) {
+			input := baseLambdaInput(tt.lambdaType)
+			input.ReservedConcurrency = "high.eventDriven"
+
+			content, err := templates.LambdaConfigPkl(tt.lambdaType, input)
+			require.NoError(t, err)
+
+			out := string(content)
+			assert.Contains(t, out, `["testlambda"] = new fn.FunctionConfig`)
+			// Only prod reserves concurrency, with the tier chosen for the lambda.
+			assert.Contains(t, out, `conc.resolve(stg, "high", "eventDriven")`)
+			assert.Contains(t, out, `if (stg == "prod")`)
+
+			for _, c := range tt.contains {
+				assert.Contains(t, out, c)
+			}
+		})
+	}
 }
 
 // =============================================================================

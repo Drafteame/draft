@@ -61,7 +61,7 @@ draft --version
 
 ### Creating a Service
 
-Create a new serverless service with boilerplate code, configuration files, and initial Lambda functions.
+Create a new serverless service with boilerplate code, configuration files, and initial Lambda functions. New services are deployed with draft-deploy; services created with `-l` (legacy path) keep the Serverless Framework layout.
 
 #### Basic Usage
 
@@ -93,11 +93,16 @@ draft new:service -t=false
 
 #### What Gets Created
 
-- `serverless.yml` - Serverless Framework configuration
-- `package.json` - Node.js dependencies for Serverless plugins
-- `config/` - Application and Serverless configuration files
-- `cmd/` - Initial Lambda function (HTTP, Cron, SQS, etc.)
+- `service.pkl` - draft-deploy service configuration (role, environment, layers, optional HTTP API)
+- `PklProject` - Pkl dependencies (`jumpship`, `jumpshipshared`, `jumpshiptemplates`)
+- `deploy.yml` - Deploy definition (`type: draft-deploy`, the feature stage is skipped)
+- `config/app/` - Application configuration
+- `cmd/` - Initial Lambda function with its `lambda-config.pkl`
 - `deps.go` - Dependency injection setup
+
+With `-l`, `serverless.yml`, `package.json`, `config/sls/` and a `lambda-config.yml` per Lambda are created instead.
+
+Before the first deploy, set the collector config layer version of each stage in `otelConfigLayerVersions` (`service.pkl`): there is no shared layer yet and a stage without a version fails to evaluate.
 
 ---
 
@@ -148,7 +153,9 @@ For an HTTP Lambda:
 - `cmd/http/<lambda-name>/handler/` - Business logic
 - `cmd/http/<lambda-name>/handler/dtos/` - Request/response models
 - `cmd/http/<lambda-name>/handler/worker/` - Core processing logic
-- `cmd/http/<lambda-name>/lambda-config.yml` - Lambda-specific config
+- `cmd/http/<lambda-name>/lambda-config.pkl` - Lambda-specific config (`lambda-config.yml` in Serverless services)
+
+In a draft-deploy service (it has a `service.pkl`) functions are discovered by the `cmd/**/lambda-config.pkl` glob, so `service.pkl` is only edited when the first HTTP Lambda declares the HTTP API.
 
 ---
 
