@@ -1,3 +1,9 @@
+## v1.31.0 (2026-12-15)
+
+
+- chore(ci): update vendor hash for version 1.31.0
+- feat(deploy): name the pull request instead of a bot in the overwrite question [DEV-1064] (#232)
+
 ## v1.30.0 (2026-12-15)
 
 
