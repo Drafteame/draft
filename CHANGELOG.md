@@ -1,3 +1,9 @@
+## v1.32.0 (2026-12-15)
+
+
+- chore(ci): update vendor hash for version 1.32.0
+- feat(deploy): name the requester when the pull request is a bot's [DEV-1064] (#233)
+
 ## v1.31.0 (2026-12-15)
 
 
