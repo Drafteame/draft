@@ -174,9 +174,9 @@ func TestRejectProd(t *testing.T) {
 }
 
 func TestWorkflowArgs(t *testing.T) {
-	got := workflowArgs("dev", "feat/live", "usertracking", false)
+	got := workflowArgs("dev", "feat/live", "usertracking", Options{})
 	want := []string{
-		"workflow", "run", "deploy_manual_all.yml", "--repo", "Drafteame/api", "--ref", "main",
+		"workflow", "run", "deploy_manual_v3.yml", "--repo", "Drafteame/api", "--ref", "main",
 		"-f", "stage=dev", "-f", "version=feat/live", "-f", "service=usertracking",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -207,7 +207,7 @@ const (
 	okSHA     = "1111111111111111111111111111111111111111"
 	otherSHA  = "2222222222222222222222222222222222222222"
 	runURL    = "https://github.com/Drafteame/api/actions/runs/987654"
-	dispatch  = "gh workflow run deploy_manual_all.yml --repo Drafteame/api --ref main -f stage=dev -f version=feat/live -f service=usertracking"
+	dispatch  = "gh workflow run deploy_manual_v3.yml --repo Drafteame/api --ref main -f stage=dev -f version=feat/live -f service=usertracking"
 	gitPrefix = "git -C "
 )
 
@@ -384,11 +384,37 @@ func TestDeployServiceNeedsServiceName(t *testing.T) {
 	}
 }
 
-func TestDeployFunctionIsRejectedForDraftDeploy(t *testing.T) {
+func TestDeployFunctionDispatchesTheWorkflowWithTheFunctions(t *testing.T) {
 	f := newFakeEnv(t)
-	err := DeployFunction(DevEnv, draftDeployDir(t), []string{"fn"})
-	if err == nil || !strings.Contains(err.Error(), "whole service") || !strings.Contains(err.Error(), "draft deploy:dev") {
-		t.Fatalf("deploy:func must explain that the service is deployed whole and how, got %v", err)
+	err := DeployFunction(DevEnv, draftDeployDir(t), []string{"fn1", "fn2"}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.dispatched(); !reflect.DeepEqual(got, []string{dispatch + " -f functions=fn1,fn2"}) {
+		t.Fatalf("dispatch = %v", got)
+	}
+}
+
+func TestDeployFunctionKeepsTheOtherFlags(t *testing.T) {
+	f := newFakeEnv(t)
+	opts := Options{Safe: true, Params: DeployParams{Steps: "5,50", DryRun: true}}
+	if err := DeployFunction(DevEnv, draftDeployDir(t), []string{"fn"}, opts); err != nil {
+		t.Fatal(err)
+	}
+	want := dispatch + " -f functions=fn -f steps=5,50 -f dry_run=true -f safe_deploy=true"
+	if got := f.dispatched(); !reflect.DeepEqual(got, []string{want}) {
+		t.Fatalf("dispatch = %v, want %q", got, want)
+	}
+}
+
+func TestDeployFunctionIsRefusedInProdForDraftDeploy(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: draft-deploy\n  envs:\n    SERVICE_NAME: usertracking\n")
+	writeFile(t, filepath.Join(dir, "service.pkl"), "amends \"x\"\nname = \"usertracking\"\n")
+	err := DeployFunction(ProdEnv, dir, []string{"fn"}, Options{})
+	if err == nil || !strings.Contains(err.Error(), "prod") {
+		t.Fatalf("prod must stay refused, got %v", err)
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("nothing may run, got %v", f.calls)
@@ -402,11 +428,11 @@ func TestFindRunFallsBackToTheRunList(t *testing.T) {
 	f.answers["gh api user"] = "nico\n"
 	f.answers["gh workflow run"] = "Created workflow_dispatch event\n"
 	f.answers["gh run list"] = `[
-	  {"databaseId": 1, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/1", "createdAt": "2026-12-14T08:00:00Z"},
-	  {"databaseId": 2, "displayTitle": "Manual redeploy: (dev) other feat/live", "url": "https://github.com/Drafteame/api/actions/runs/2", "createdAt": "2026-12-14T10:00:05Z"},
-	  {"databaseId": 3, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/3", "createdAt": "2026-12-14T10:00:07Z"}
+	  {"databaseId": 1, "displayTitle": "Manual deploy V3: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/1", "createdAt": "2026-12-14T08:00:00Z"},
+	  {"databaseId": 2, "displayTitle": "Manual deploy V3: (dev) other feat/live", "url": "https://github.com/Drafteame/api/actions/runs/2", "createdAt": "2026-12-14T10:00:05Z"},
+	  {"databaseId": 3, "displayTitle": "Manual deploy V3: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/3", "createdAt": "2026-12-14T10:00:07Z"}
 	]`
-	url, id := findRun("", "dev", "usertracking", "feat/live", now())
+	url, id := findRun("", "dev", "usertracking", "feat/live", DeployParams{}, now())
 	if url != "https://github.com/Drafteame/api/actions/runs/3" || id != "3" {
 		t.Fatalf("got %q %q", url, id)
 	}
@@ -415,7 +441,7 @@ func TestFindRunFallsBackToTheRunList(t *testing.T) {
 func TestFindRunGivesUpAfterABoundedWait(t *testing.T) {
 	f := newFakeEnv(t)
 	f.answers["gh run list"] = "[]"
-	if url, _ := findRun("", "dev", "usertracking", "feat/live", now()); url != "" {
+	if url, _ := findRun("", "dev", "usertracking", "feat/live", DeployParams{}, now()); url != "" {
 		t.Fatalf("found %q in an empty list", url)
 	}
 	if f.sleeps != runLookups-1 {
@@ -552,16 +578,16 @@ func TestPullRequestFilterPicksThePersonBehindTheBot(t *testing.T) {
 	}
 }
 
-func TestSafeAddsDeployMode(t *testing.T) {
+func TestSafeAddsSafeDeploy(t *testing.T) {
 	f := newFakeEnv(t)
 	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Safe: true})
 	if res[0].Err != nil {
 		t.Fatal(res[0].Err)
 	}
-	if got := f.dispatched(); !reflect.DeepEqual(got, []string{dispatch + " -f deploy_mode=safe"}) {
+	if got := f.dispatched(); !reflect.DeepEqual(got, []string{dispatch + " -f safe_deploy=true"}) {
 		t.Fatalf("dispatch = %v", got)
 	}
-	if strings.Contains(strings.Join(workflowArgs("dev", "b", "s", false), " "), "deploy_mode") {
+	if strings.Contains(strings.Join(workflowArgs("dev", "b", "s", Options{}), " "), "safe_deploy") {
 		t.Fatal("without --safe the input is not sent")
 	}
 }

@@ -246,7 +246,7 @@ func TestDeployFunctionUploadsThroughS3(t *testing.T) {
 	f.answers["list-aliases"] = `{"Aliases":[{"Name":"live"}]}`
 	dir := functionDir(t, false)
 
-	if err := DeployFunction(DevEnv, dir, []string{"hello"}); err != nil {
+	if err := DeployFunction(DevEnv, dir, []string{"hello"}, Options{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -287,7 +287,7 @@ func TestDeployFunctionRemovesTheObjectWhenTheUpdateFails(t *testing.T) {
 	f.fail["update-function-code"] = errors.New("exit 255")
 	dir := functionDir(t, false)
 
-	err := DeployFunction(DevEnv, dir, []string{"hello"})
+	err := DeployFunction(DevEnv, dir, []string{"hello"}, Options{})
 	if err == nil {
 		t.Fatal("a failed update must fail the deploy")
 	}
@@ -305,7 +305,7 @@ func TestDeployFunctionStopsWhenTheUploadFails(t *testing.T) {
 	f.fail["aws s3 cp"] = errors.New("exit 1")
 	dir := functionDir(t, false)
 
-	if err := DeployFunction(DevEnv, dir, []string{"hello"}); err == nil {
+	if err := DeployFunction(DevEnv, dir, []string{"hello"}, Options{}); err == nil {
 		t.Fatal("a failed upload must fail the deploy")
 	}
 	if f.has("update-function-code") {
@@ -318,7 +318,7 @@ func TestDeployFunctionStopsWhenTheBucketCannotBeResolved(t *testing.T) {
 	f.fail["describe-stack-resource"] = errors.New("exit 254")
 	dir := functionDir(t, false)
 
-	if err := DeployFunction(DevEnv, dir, []string{"hello"}); err == nil {
+	if err := DeployFunction(DevEnv, dir, []string{"hello"}, Options{}); err == nil {
 		t.Fatal("an unresolved bucket must fail the deploy")
 	}
 	if f.has("aws s3 cp") {
@@ -335,7 +335,7 @@ func TestDeployFunctionPklPackagesWithConfigAndReadsTheServiceFromJSON(t *testin
 	// the render is faked: write the file pkl would have produced
 	writeFile(t, filepath.Join(dir, "serverless.json"), `{"service": "sessions", "provider": {}}`)
 
-	if err := DeployFunction(DevEnv, dir, []string{"hello"}); err != nil {
+	if err := DeployFunction(DevEnv, dir, []string{"hello"}, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if !f.has("env STAGE=dev pkl eval -f json -o serverless.json --project-dir . serverless.pkl") {
@@ -354,7 +354,7 @@ func TestDeployFunctionDeployignoreStillSkips(t *testing.T) {
 	dir := functionDir(t, false)
 	writeFile(t, filepath.Join(dir, ".deployignore"), "")
 
-	if err := DeployFunction(DevEnv, dir, []string{"hello"}); err != nil {
+	if err := DeployFunction(DevEnv, dir, []string{"hello"}, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.scripts) != 0 {
