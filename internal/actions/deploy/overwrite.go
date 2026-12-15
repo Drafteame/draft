@@ -147,14 +147,21 @@ func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) e
 	return decline(ask(msg + ". Overwrite? [y/N]"))
 }
 
-// pullRequestOf finds the pull request of a commit and its author. It is only wording: any failure (gh missing, no
+// pullRequestFilter picks, from the pulls of a commit, the first one's URL and the person behind it: its author, or, when the
+// author is a bot (the Software Factory opens its PRs as drafter-engineer[bot]), the login of the body line
+// `Solicitado por: @<login>`, else the first assignee, else the bot. No pull request prints `null null`.
+const pullRequestFilter = `.[0] | "\(.html_url) \(if (.user.login // "" | endswith("[bot]")) then ` +
+	`((.body // "" | capture("(?m)^Solicitado por:\\s*@(?<l>[A-Za-z0-9-]+)") | .l) // .assignees[0].login // .user.login) ` +
+	`else .user.login end)"`
+
+// pullRequestOf finds the pull request of a commit and who is behind it. It is only wording: any failure (gh missing, no
 // permission, no PR for the commit, an unexpected answer) is ok=false and the caller keeps the plain text.
 func pullRequestOf(sha string) (url, author string, ok bool) {
 	if sha == "" {
 		return "", "", false
 	}
 	out, err := runCmd("gh", "api", fmt.Sprintf("repos/%s/commits/%s/pulls", workflowRepo, sha),
-		"--jq", `.[0] | "\(.html_url) \(.user.login)"`)
+		"--jq", pullRequestFilter)
 	if err != nil {
 		return "", "", false
 	}
