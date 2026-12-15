@@ -173,7 +173,7 @@ func TestRejectProd(t *testing.T) {
 }
 
 func TestWorkflowArgs(t *testing.T) {
-	got := workflowArgs("dev", "feat/live", "usertracking")
+	got := workflowArgs("dev", "feat/live", "usertracking", false)
 	want := []string{
 		"workflow", "run", "deploy_manual_all.yml", "--repo", "Drafteame/api", "--ref", "main",
 		"-f", "stage=dev", "-f", "version=feat/live", "-f", "service=usertracking",
@@ -197,6 +197,9 @@ type fakeEnv struct {
 	fail    map[string]error
 	stream  func() error
 	sleeps  int
+	// questions are what the user was asked; reply is the answer given to each.
+	questions []string
+	reply     string
 }
 
 const (
@@ -210,8 +213,12 @@ const (
 func newFakeEnv(t *testing.T) *fakeEnv {
 	t.Helper()
 	f := &fakeEnv{answers: map[string]string{}, fail: map[string]error{}}
-	origRun, origStream, origSleep, origNow := runCmd, streamCmd, sleep, now
-	t.Cleanup(func() { runCmd, streamCmd, sleep, now = origRun, origStream, origSleep, origNow })
+	origRun, origStream, origSleep, origNow, origAsk := runCmd, streamCmd, sleep, now, ask
+	t.Cleanup(func() { runCmd, streamCmd, sleep, now, ask = origRun, origStream, origSleep, origNow, origAsk })
+	ask = func(q string) (string, error) {
+		f.questions = append(f.questions, q)
+		return f.reply, nil
+	}
 
 	runCmd = func(name string, args ...string) (string, error) {
 		line := name + " " + strings.Join(args, " ")
@@ -245,6 +252,8 @@ func newFakeEnv(t *testing.T) *fakeEnv {
 	f.answers["status --porcelain"] = ""
 	f.answers["rev-parse HEAD"] = okSHA + "\n"
 	f.answers["ls-remote"] = okSHA + "\trefs/heads/feat/live\n"
+	f.answers["draft-deploy status"] = `{"registered":false}`
+	f.answers["gh api user"] = "nico\n"
 	f.answers["gh workflow run"] = "Created workflow_dispatch event\n" + runURL + "\n"
 	return f
 }
@@ -388,6 +397,8 @@ func TestDeployFunctionIsRejectedForDraftDeploy(t *testing.T) {
 // When `gh workflow run` prints no URL the run is found by its run-name, ignoring older runs and other inputs.
 func TestFindRunFallsBackToTheRunList(t *testing.T) {
 	f := newFakeEnv(t)
+	f.answers["draft-deploy status"] = `{"registered":false}`
+	f.answers["gh api user"] = "nico\n"
 	f.answers["gh workflow run"] = "Created workflow_dispatch event\n"
 	f.answers["gh run list"] = `[
 	  {"databaseId": 1, "displayTitle": "Manual redeploy: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/1", "createdAt": "2026-12-14T08:00:00Z"},
@@ -413,10 +424,159 @@ func TestFindRunGivesUpAfterABoundedWait(t *testing.T) {
 
 func TestWatchWithoutAFoundRunIsAnError(t *testing.T) {
 	f := newFakeEnv(t)
+	f.answers["draft-deploy status"] = `{"registered":false}`
+	f.answers["gh api user"] = "nico\n"
 	f.answers["gh workflow run"] = ""
 	f.answers["gh run list"] = "[]"
 	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Watch: true})
 	if res[0].Err == nil || len(f.streams) != 0 {
 		t.Fatalf("an unfound run cannot be watched: %v %v", res[0].Err, f.streams)
+	}
+}
+
+// liveJSON is a `draft-deploy status --json` with a live release.
+func liveJSON(actor, branch, finished, rolledAt, rolledBy string) string {
+	q := func(v string) string {
+		if v == "" {
+			return "null"
+		}
+		return `"` + v + `"`
+	}
+	extra := ""
+	if rolledAt != "" {
+		extra = `,"rolledBackAt":` + q(rolledAt)
+		if rolledBy != "" {
+			extra += `,"rolledBackBy":` + q(rolledBy)
+		}
+	}
+	return `{"registered":true,"live":{"actor":` + q(actor) + `,"branch":` + q(branch) + `,"finishedAt":` + q(finished) + extra + `}}`
+}
+
+func TestSafeAddsDeployMode(t *testing.T) {
+	f := newFakeEnv(t)
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Safe: true})
+	if res[0].Err != nil {
+		t.Fatal(res[0].Err)
+	}
+	if got := f.dispatched(); !reflect.DeepEqual(got, []string{dispatch + " -f deploy_mode=safe"}) {
+		t.Fatalf("dispatch = %v", got)
+	}
+	if strings.Contains(strings.Join(workflowArgs("dev", "b", "s", false), " "), "deploy_mode") {
+		t.Fatal("without --safe the input is not sent")
+	}
+}
+
+func TestSafeIsRefusedForServerless(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "serverless.yml"), "service: x\n")
+	res := DeployService(DevEnv, []string{dir}, Options{Safe: true})
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "--safe") {
+		t.Fatalf("err = %v", res[0].Err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("nothing may run: %v", f.calls)
+	}
+}
+
+func TestStatusIsReadOnlyForTheDevState(t *testing.T) {
+	f := newFakeEnv(t)
+	DeployService(DevEnv, []string{draftDeployDir(t)}, Options{})
+	want := "draft-deploy status --json --service-name usertracking --stage dev --profile draftea-dev --state-table draft_deploy_state --package-bucket draft-deploy-packages-dev"
+	found := false
+	for _, c := range f.calls {
+		if c == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("status call %q not found in %v", want, f.calls)
+	}
+}
+
+func TestOverwriteQuestion(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   string
+		reply    string
+		wantAsk  string // substring of the question; empty = no question
+		wantDisp bool
+	}{
+		{"another actor, recent", liveJSON("ana", "feat/live", "2026-12-14T09:30:00Z", "", ""), "y",
+			"usertracking in dev is running feat/live from ana, deployed 30 min ago. Overwrite? [y/N]", true},
+		{"another actor, declined", liveJSON("ana", "feat/live", "2026-12-14T09:30:00Z", "", ""), "",
+			"Overwrite? [y/N]", false},
+		{"my own deploy of this branch", liveJSON("nico", "feat/live", "2026-12-14T09:30:00Z", "", ""), "", "", true},
+		{"same actor, another branch", liveJSON("nico", "feat/other", "2026-12-14T09:30:00Z", "", ""), "y",
+			"is running feat/other from nico", true},
+		{"main by another actor, recent, no rollback", liveJSON("aviator-app[bot]", "main", "2026-12-14T09:50:00Z", "", ""), "", "", true},
+		{"main by another actor, rolled back recently", liveJSON("aviator-app[bot]", "main", "2026-12-14T03:00:00Z", "2026-12-14T09:50:00Z", "ana"), "y",
+			"usertracking in dev is running main from aviator-app[bot], deployed 420 min ago, rolled back by ana 10 min ago. Overwrite? [y/N]", true},
+		{"main rolled back recently, declined", liveJSON("aviator-app[bot]", "main", "2026-12-14T03:00:00Z", "2026-12-14T09:50:00Z", ""), "",
+			"rolled back automatically 10 min ago", false},
+		{"main, rollback older than 2 hours", liveJSON("aviator-app[bot]", "main", "2026-12-14T03:00:00Z", "2026-12-14T07:00:00Z", "ana"), "", "", true},
+		{"another actor but old", liveJSON("ana", "feat/live", "2026-12-14T07:00:00Z", "", ""), "", "", true},
+		{"restored release is old but the rollback is recent", liveJSON("nico", "feat/live", "2026-12-14T03:00:00Z", "2026-12-14T09:50:00Z", "ana"), "y",
+			"rolled back by ana 10 min ago", true},
+		{"rolled back by the run itself", liveJSON("nico", "feat/live", "2026-12-14T03:00:00Z", "2026-12-14T09:50:00Z", ""), "y",
+			"rolled back automatically 10 min ago", true},
+		{"not registered", `{"registered":false}`, "", "", true},
+		{"no live release", `{"registered":true,"live":null}`, "", "", true},
+		{"unknown actor and branch", liveJSON("", "", "2026-12-14T09:30:00Z", "", ""), "y",
+			"is running an unknown branch from an unknown actor", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeEnv(t)
+			f.answers["draft-deploy status"] = tt.status
+			f.reply = tt.reply
+			res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{})
+			if tt.wantAsk == "" {
+				if len(f.questions) != 0 {
+					t.Fatalf("no question expected, got %v", f.questions)
+				}
+			} else if len(f.questions) != 1 || !strings.Contains(f.questions[0], tt.wantAsk) {
+				t.Fatalf("questions = %v, want one with %q", f.questions, tt.wantAsk)
+			}
+			if tt.wantDisp {
+				if res[0].Err != nil || len(f.dispatched()) != 1 {
+					t.Fatalf("expected a dispatch: %v %v", res[0].Err, f.dispatched())
+				}
+			} else if !errors.Is(res[0].Err, ErrNotOverwriting) || len(f.dispatched()) != 0 {
+				t.Fatalf("expected a refusal without dispatch: %v %v", res[0].Err, f.dispatched())
+			}
+		})
+	}
+}
+
+func TestYesSkipsTheStatusAndTheQuestion(t *testing.T) {
+	f := newFakeEnv(t)
+	f.answers["draft-deploy status"] = liveJSON("ana", "feat/live", "2026-12-14T09:59:00Z", "", "")
+	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Yes: true})
+	if res[0].Err != nil || len(f.questions) != 0 || len(f.dispatched()) != 1 {
+		t.Fatalf("err=%v questions=%v dispatched=%v", res[0].Err, f.questions, f.dispatched())
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "draft-deploy") {
+			t.Fatalf("--yes must not read the status: %v", c)
+		}
+	}
+}
+
+func TestStatusFailureWarnsAndAsksAnyway(t *testing.T) {
+	for _, reply := range []string{"", "y"} {
+		f := newFakeEnv(t)
+		f.fail["draft-deploy status"] = errors.New("executable file not found")
+		f.reply = reply
+		res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{})
+		if len(f.questions) != 1 || !strings.Contains(f.questions[0], "Could not read the status") {
+			t.Fatalf("questions = %v", f.questions)
+		}
+		if reply == "y" && (res[0].Err != nil || len(f.dispatched()) != 1) {
+			t.Fatalf("yes must dispatch: %v", res[0].Err)
+		}
+		if reply == "" && (!errors.Is(res[0].Err, ErrNotOverwriting) || len(f.dispatched()) != 0) {
+			t.Fatalf("no must not dispatch: %v", res[0].Err)
+		}
 	}
 }

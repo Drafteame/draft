@@ -434,10 +434,14 @@ A service name is found in a `serverless.yml` (`service:`) or a `service.pkl` (`
 ```bash
 draft deploy:dev usertracking            # tool chosen from deploy.yml
 draft deploy:dev usertracking --watch    # draft-deploy service: follow the workflow run and exit with its code
+draft deploy:dev usertracking --safe     # draft-deploy service: deploy_mode=safe (dev watches CloudWatch for 60 s after 100% and rolls back on an error)
+draft deploy:dev usertracking --yes      # draft-deploy service: do not ask before replacing a recent version of someone else
 draft deploy:func:dev gamestats fn1 fn2 # Serverless services only
 ```
 
 draft-deploy services are not deployed from a laptop: their recoverable mode needs a CI run (the run id owns the deploy lease). `draft deploy:<stage>` runs `gh workflow run deploy_manual_all.yml --repo Drafteame/api --ref main` with `stage`, `version` (the current branch) and `service` (`deploy.envs.SERVICE_NAME` of the `deploy.yml`, which can differ from the name in `service.pkl`), prints the link to the run and, with `--watch`, follows it with `gh run watch` and ends with its exit code.
+
+Before dispatching, `draft` reads (read only, `draft-deploy status --json` with the dev profile, state table `draft_deploy_state` and bucket `draft-deploy-packages-<stage>`) who has the service live. If that release was deployed, or rolled back, in the last 2 hours by someone else or from another branch, it asks `<service> in <stage> is running <branch> from <actor>, deployed <N> min ago. Overwrite? [y/N]` (a recent rollback adds `rolled back by <who> <N> min ago`, or `rolled back automatically` when the run did it itself) and dispatches only on `y`. It does not ask when the running release is from `main` (what merges deploy), unless it was rolled back in the last 2 hours; an unknown (empty) branch is asked about. If the status cannot be read (for example `draft-deploy` is not installed) it warns and asks anyway. The check needs `draft-deploy` v0.17.0 or newer: older versions do not report who has the service live in `status --json`. `--yes` skips the check and the question. `--safe` sends `deploy_mode=safe`; it is refused for Serverless services.
 
 - Before dispatching, `origin` must be `Drafteame/api`, the branch must be pushed and the local HEAD must be what `origin` has; uncommitted changes (tracked files) or unpushed commits are an error and nothing is dispatched.
 - Needs `gh`, authenticated with access to `Drafteame/api`.

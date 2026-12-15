@@ -65,6 +65,13 @@ The tool is chosen from deploy.type in the service deploy.yml, for this stage
                                   dispatched. The workflow service input is deploy.envs.SERVICE_NAME.
                                   Needs gh, authenticated. In prod it is refused: prod is deployed
                                   only by CI (tag), with a progressive rollout.
+                                  Before dispatching it reads, from draft-deploy status (read only),
+                                  who has the service live. If it was deployed or rolled back by
+                                  someone else (or from another branch) in the last 2 hours it asks
+                                  "Overwrite? [y/N]". It does not ask when what runs is from main,
+                                  unless it was rolled back in the last 2 hours; an unknown branch
+                                  is asked about. --yes skips the question. --safe dispatches with
+                                  deploy_mode=safe (dev watches CloudWatch 60 s after 100%% and rolls back on an error).
 Any other value is an error and nothing is deployed.
 
 Examples:
@@ -98,6 +105,10 @@ Examples:
 	}
 	cmd.Flags().BoolVar(&opts.Watch, "watch", false,
 		"Follow the dispatched workflow run until it ends and exit with its code (draft-deploy services only)")
+	cmd.Flags().BoolVar(&opts.Safe, "safe", false,
+		"Dispatch with deploy_mode=safe: dev watches CloudWatch for 60 s after 100% and rolls back on an error (draft-deploy services only)")
+	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false,
+		"Do not ask before replacing a version someone else deployed (not from main) or that was rolled back in the last 2 hours (draft-deploy services only)")
 	return cmd
 }
 

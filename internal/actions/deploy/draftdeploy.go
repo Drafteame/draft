@@ -33,6 +33,10 @@ var runURLPattern = regexp.MustCompile(`https://github\.com/` + regexp.QuoteMeta
 type Options struct {
 	// Watch follows the dispatched run with `gh run watch` and ends with its exit code.
 	Watch bool
+	// Safe dispatches the workflow with deploy_mode=safe: dev watches CloudWatch for 60 s after 100% and rolls back on an error.
+	Safe bool
+	// Yes skips the question asked before replacing a version someone else deployed recently.
+	Yes bool
 }
 
 // ExitError carries the exit code a command has to end with.
@@ -152,9 +156,10 @@ func shortSHA(s string) string {
 	return s
 }
 
-// workflowArgs is the `gh workflow run` command line: stage, the branch as version and the SERVICE_NAME, no groups.
-func workflowArgs(stage, branch, serviceName string) []string {
-	return []string{
+// workflowArgs is the `gh workflow run` command line: stage, the branch as version and the SERVICE_NAME, no groups. safe adds
+// deploy_mode=safe; without it the input is not sent and the workflow default (fast) applies.
+func workflowArgs(stage, branch, serviceName string, safe bool) []string {
+	args := []string{
 		"workflow", "run", workflowFile,
 		"--repo", workflowRepo,
 		"--ref", workflowRef,
@@ -162,6 +167,10 @@ func workflowArgs(stage, branch, serviceName string) []string {
 		"-f", "version=" + branch,
 		"-f", "service=" + serviceName,
 	}
+	if safe {
+		args = append(args, "-f", "deploy_mode=safe")
+	}
+	return args
 }
 
 // runTitle is the run-name of the workflow for these inputs.
@@ -184,9 +193,12 @@ func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 	}
 
 	stage := env.Stage()
+	if err := confirmOverwrite(env, serviceName, branch, opts.Yes); err != nil {
+		return err
+	}
 	log.Infof("Dispatching %s (%s) for %s on %s...", workflowFile, workflowRepo, serviceName, branch)
 	dispatchedAt := now()
-	out, err := runCmd("gh", workflowArgs(stage, branch, serviceName)...)
+	out, err := runCmd("gh", workflowArgs(stage, branch, serviceName, opts.Safe)...)
 	if err != nil {
 		return fmt.Errorf("dispatching the workflow: %w", err)
 	}
