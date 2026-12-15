@@ -10,7 +10,7 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        draftVersion = "1.30.0";
+        draftVersion = "1.31.0";
       in
       {
         devShell = pkgs.mkShell {
