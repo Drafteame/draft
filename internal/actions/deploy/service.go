@@ -39,6 +39,11 @@ func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 			continue
 		}
 
+		if opts.Safe {
+			results = append(results, DeployResult{Name: arg, Err: fmt.Errorf("--safe applies only to draft-deploy services: %s is deployed with Serverless", arg)})
+			continue
+		}
+
 		if accountID == "" {
 			log.Info("Fetching AWS Account ID...")
 			accountID, err = aws.GetAccountID(env.Profile)

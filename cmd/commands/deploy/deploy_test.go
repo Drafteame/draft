@@ -34,6 +34,14 @@ func TestWatchFlagOnlyOnTheServiceCommand(t *testing.T) {
 	if NewFuncCmd(deployaction.DevEnv).Flags().Lookup("watch") != nil {
 		t.Error("deploy:func has no run to watch")
 	}
+	for _, c := range []string{"safe", "yes"} {
+		if NewServiceCmd(deployaction.DevEnv).Flags().Lookup(c) == nil {
+			t.Errorf("deploy:<stage> needs --%s", c)
+		}
+		if NewFuncCmd(deployaction.DevEnv).Flags().Lookup(c) != nil {
+			t.Errorf("deploy:func has no --%s", c)
+		}
+	}
 	for _, c := range []string{"rollout"} {
 		if NewServiceCmd(deployaction.DevEnv).Flags().Lookup(c) != nil {
 			t.Errorf("--%s is not offered until the workflow has the input", c)
