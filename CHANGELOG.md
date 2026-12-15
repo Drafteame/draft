@@ -1,3 +1,9 @@
+## v1.30.0 (2026-12-15)
+
+
+- chore(ci): update vendor hash for version 1.30.0
+- feat(deploy): add --safe and ask before replacing a recent deploy of someone else [DEV-1064] (#231)
+
 ## v1.29.0 (2026-12-14)
 
 
