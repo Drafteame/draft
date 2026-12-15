@@ -452,6 +452,63 @@ func liveJSON(actor, branch, finished, rolledAt, rolledBy string) string {
 	return `{"registered":true,"live":{"actor":` + q(actor) + `,"branch":` + q(branch) + `,"finishedAt":` + q(finished) + extra + `}}`
 }
 
+// withSHA adds the commit of the running release to a liveJSON.
+func withSHA(status, sha string) string {
+	return strings.Replace(status, `"live":{`, `"live":{"releaseSha":"`+sha+`",`, 1)
+}
+
+func TestBotActorIsReplacedByThePullRequest(t *testing.T) {
+	const sha = "497baad9a4f890345c740b060aa3000456f19983"
+	const pulls = "gh api repos/Drafteame/api/commits/" + sha + "/pulls"
+	bot := withSHA(liveJSON("aviator-app[bot]", "main", "2026-12-14T09:50:00Z", "2026-12-14T09:55:00Z", ""), sha)
+	tests := []struct {
+		name   string
+		status string
+		answer string
+		fail   error
+		want   string
+		noCall bool
+	}{
+		{"bot with a pull request", bot, "https://github.com/Drafteame/api/pull/13031 ana\n", nil,
+			"usertracking in dev is running main (https://github.com/Drafteame/api/pull/13031 by ana), deployed 10 min ago", false},
+		{"bot without a pull request", bot, "null null\n", nil,
+			"usertracking in dev is running main from aviator-app[bot], deployed 10 min ago", false},
+		{"bot and gh fails", bot, "", errors.New("gh: not logged in"),
+			"usertracking in dev is running main from aviator-app[bot], deployed 10 min ago", false},
+		{"bot without a sha", liveJSON("aviator-app[bot]", "main", "2026-12-14T09:50:00Z", "2026-12-14T09:55:00Z", ""), "", nil,
+			"usertracking in dev is running main from aviator-app[bot], deployed 10 min ago", true},
+		{"human actor", withSHA(liveJSON("ana", "feat/other", "2026-12-14T09:50:00Z", "", ""), sha), "https://github.com/Drafteame/api/pull/1 zed\n", nil,
+			"usertracking in dev is running feat/other from ana, deployed 10 min ago", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeEnv(t)
+			f.answers["draft-deploy status"] = tt.status
+			f.answers[pulls] = tt.answer
+			if tt.fail != nil {
+				f.fail[pulls] = tt.fail
+			}
+			f.reply = "y"
+			res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{})
+			if res[0].Err != nil || len(f.dispatched()) != 1 {
+				t.Fatalf("the deploy must never be blocked by this: %v %v", res[0].Err, f.dispatched())
+			}
+			if len(f.questions) != 1 || !strings.Contains(f.questions[0], tt.want) {
+				t.Fatalf("questions = %v, want one with %q", f.questions, tt.want)
+			}
+			looked := false
+			for _, c := range f.calls {
+				if strings.HasPrefix(c, pulls) {
+					looked = true
+				}
+			}
+			if tt.noCall && looked {
+				t.Fatalf("the pull request must not be looked up: %v", f.calls)
+			}
+		})
+	}
+}
+
 func TestSafeAddsDeployMode(t *testing.T) {
 	f := newFakeEnv(t)
 	res := DeployService(DevEnv, []string{draftDeployDir(t)}, Options{Safe: true})

@@ -30,6 +30,7 @@ type liveStatus struct {
 	Live       *struct {
 		Actor        *string `json:"actor"`
 		Branch       *string `json:"branch"`
+		ReleaseSHA   *string `json:"releaseSha"`
 		FinishedAt   *string `json:"finishedAt"`
 		RolledBackAt *string `json:"rolledBackAt"`
 		RolledBackBy *string `json:"rolledBackBy"`
@@ -122,11 +123,17 @@ func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) e
 	if liveBranch != "" {
 		what = liveBranch
 	}
-	who := "an unknown actor"
+	who := "from an unknown actor"
 	if actor != "" {
-		who = actor
+		who = "from " + actor
 	}
-	msg := fmt.Sprintf("%s in %s is running %s from %s", serviceName, stage, what, who)
+	// A bot (aviator-app[bot] merges everything to main) says nothing about who made the change: name the PR and its author.
+	if strings.HasSuffix(actor, "[bot]") {
+		if url, author, ok := pullRequestOf(deref(live.ReleaseSHA)); ok {
+			who = fmt.Sprintf("(%s by %s)", url, author)
+		}
+	}
+	msg := fmt.Sprintf("%s in %s is running %s %s", serviceName, stage, what, who)
 	if hasDeploy {
 		msg += fmt.Sprintf(", deployed %d min ago", minutesAgo(deployedAt))
 	}
@@ -138,6 +145,24 @@ func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) e
 		}
 	}
 	return decline(ask(msg + ". Overwrite? [y/N]"))
+}
+
+// pullRequestOf finds the pull request of a commit and its author. It is only wording: any failure (gh missing, no
+// permission, no PR for the commit, an unexpected answer) is ok=false and the caller keeps the plain text.
+func pullRequestOf(sha string) (url, author string, ok bool) {
+	if sha == "" {
+		return "", "", false
+	}
+	out, err := runCmd("gh", "api", fmt.Sprintf("repos/%s/commits/%s/pulls", workflowRepo, sha),
+		"--jq", `.[0] | "\(.html_url) \(.user.login)"`)
+	if err != nil {
+		return "", "", false
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 2 || !strings.HasPrefix(fields[0], "https://") {
+		return "", "", false
+	}
+	return fields[0], fields[1], true
 }
 
 func decline(answer string, err error) error {
