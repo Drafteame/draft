@@ -80,7 +80,7 @@ func readLive(env EnvConfig, serviceName string) (*liveStatus, error) {
 }
 
 // confirmOverwrite asks before a dispatch would replace a version someone else deployed, or one that was rolled back, in the
-// last two hours. yes skips the check. When the status cannot be read it warns and asks anyway.
+// last two hours. A release from main does not count as someone else's (only a recent rollback of it does). yes skips the check. When the status cannot be read it warns and asks anyway.
 func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) error {
 	if yesFlag {
 		return nil
@@ -111,8 +111,10 @@ func confirmOverwrite(env EnvConfig, serviceName, branch string, yesFlag bool) e
 	me, _ := runCmd("gh", "api", "user", "--jq", ".login")
 	me = strings.TrimSpace(me)
 	actor, liveBranch := deref(live.Actor), deref(live.Branch)
+	// Nothing to ask about the user's own deploy of this branch, or about main (what merges deploy): unless it was
+	// rolled back recently, which is always worth knowing. An unknown (empty) branch is not main: it is asked about.
 	mine := me != "" && actor == me && liveBranch == branch
-	if mine && !recentRollback {
+	if (mine || liveBranch == "main") && !recentRollback {
 		return nil
 	}
 
