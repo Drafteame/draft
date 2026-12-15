@@ -7,10 +7,16 @@ import (
 
 type ServiceTemplates struct {
 	ServerlessYAML []byte
-	PackageJSON    []byte
-	DepsGo         []byte
-	Config         ServiceTemplatesConfig
-	Lambda         ServiceTemplatesLambda
+	// ServicePkl, PklProject and DeployYAML are only set for draft-deploy services.
+	ServicePkl  []byte
+	PklProject  []byte
+	DeployYAML  []byte
+	PackageJSON []byte
+	// PnpmWorkspaceYAML is only set for Serverless services.
+	PnpmWorkspaceYAML []byte
+	DepsGo            []byte
+	Config            ServiceTemplatesConfig
+	Lambda            ServiceTemplatesLambda
 }
 
 func (s *ServiceTemplates) SetPlain(plain LambdaPlain) {
@@ -42,9 +48,14 @@ type ServiceTemplatesLambda struct {
 func NewServiceTemplates(data any) (*ServiceTemplates, error) {
 	s := new(ServiceTemplates)
 
+	if isDraftDeploy(data) {
+		return s, loadDraftDeploy(s, data)
+	}
+
 	loaders := []func(*ServiceTemplates, any) error{
 		loadServerlessYAML,
 		loadPackageJSON,
+		loadPnpmWorkspaceYAML,
 		loadDepsGo,
 		loadConfig,
 		loadLambda,
@@ -135,4 +146,15 @@ func loadConfig(v *ServiceTemplates, data any) error {
 
 func loadLambda(v *ServiceTemplates, data any) error {
 	return loadLambdaPlain(v, data)
+}
+
+func loadPnpmWorkspaceYAML(v *ServiceTemplates, _ any) error {
+	content, err := sls.ReadFile("tmpl/sls/pnpm-workspace.yaml.tmpl")
+	if err != nil {
+		return err
+	}
+
+	v.PnpmWorkspaceYAML = content
+
+	return nil
 }

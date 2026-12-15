@@ -15,9 +15,15 @@ func (nl *NewLambda) postCreate() error {
 		return nil
 	}
 
+	register := nl.addToServerlessYAML
+	if nl.draftDeploy {
+		// Functions are found by a glob over cmd/**/lambda-config.pkl: only an HTTP API needs a change.
+		register = nl.addHTTPAPIToServicePkl
+	}
+
 	actions := []func() error{
 		nl.addToDepsGo,
-		nl.addToServerlessYAML,
+		register,
 		nl.format,
 		nl.restoreDepsTag, // Restore tag after formatting
 	}
@@ -49,6 +55,54 @@ func (nl *NewLambda) addToServerlessYAML() error {
 	newContent := strings.ReplaceAll(string(content), data.NextLambdaImportTag, line)
 
 	return files.Create(path, []byte(newContent))
+}
+
+const (
+	pklHTTPAPIMarker = "httpApi = new httpApiPkg.HttpApi"
+
+	pklHTTPAPIResource = `httpApi = new resourcesPkg.ResourceSpec {
+    managedBy = "draft-deploy"
+    name = module.name
+  }
+  `
+
+	pklHTTPAPIBlock = `/// The HTTP API is created by draft-deploy; routes come from the httpApi events of each lambda-config.pkl.
+/// It has no custom domain: set domainName and mappingKey (see httpDomains and httpMappingKey) to map it.
+httpApi = new httpApiPkg.HttpApi {
+  stage = "$default"
+  metrics = true
+}
+
+`
+)
+
+// addHTTPAPIToServicePkl declares the HTTP API in service.pkl the first time an
+// HTTP lambda is added to a service that has none. Other lambda types need no change.
+func (nl *NewLambda) addHTTPAPIToServicePkl() error {
+	if nl.input.LambdaType != "http" {
+		return nil
+	}
+
+	path := nl.input.ServicePath + "/service.pkl"
+
+	content, err := files.Read(path)
+	if err != nil {
+		return err
+	}
+
+	text := string(content)
+	if strings.Contains(text, pklHTTPAPIMarker) {
+		return nil
+	}
+
+	if !strings.Contains(text, data.NextPklResourceTag) || !strings.Contains(text, data.NextPklHTTPAPITag) {
+		return fmt.Errorf("%s has no %s or %s tag: declare the HTTP API by hand", path, data.NextPklResourceTag, data.NextPklHTTPAPITag)
+	}
+
+	text = strings.Replace(text, data.NextPklResourceTag, pklHTTPAPIResource+data.NextPklResourceTag, 1)
+	text = strings.Replace(text, data.NextPklHTTPAPITag, pklHTTPAPIBlock+data.NextPklHTTPAPITag, 1)
+
+	return files.Create(path, []byte(text))
 }
 
 func (nl *NewLambda) addToDepsGo() error {

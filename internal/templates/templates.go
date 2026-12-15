@@ -10,6 +10,9 @@ var (
 	//go:embed tmpl/sls
 	sls embed.FS
 
+	//go:embed tmpl/dd
+	dd embed.FS
+
 	//go:embed tmpl/domain
 	//go:embed tmpl/domain/service/postgres/.mockery.pkg.yml.tmpl
 	//go:embed tmpl/domain/service/dynamo/.mockery.pkg.yml.tmpl

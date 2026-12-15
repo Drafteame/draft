@@ -61,7 +61,7 @@ draft --version
 
 ### Creating a Service
 
-Create a new serverless service with boilerplate code, configuration files, and initial Lambda functions.
+Create a new serverless service with boilerplate code, configuration files, and initial Lambda functions. New services are deployed with draft-deploy; services created with `-l` (legacy path) keep the Serverless Framework layout.
 
 #### Basic Usage
 
@@ -93,11 +93,16 @@ draft new:service -t=false
 
 #### What Gets Created
 
-- `serverless.yml` - Serverless Framework configuration
-- `package.json` - Node.js dependencies for Serverless plugins
-- `config/` - Application and Serverless configuration files
-- `cmd/` - Initial Lambda function (HTTP, Cron, SQS, etc.)
+- `service.pkl` - draft-deploy service configuration (role, environment, layers, optional HTTP API)
+- `PklProject` - Pkl dependencies (`jumpship`, `jumpshipshared`, `jumpshiptemplates`)
+- `deploy.yml` - Deploy definition (`type: draft-deploy`, the feature stage is skipped)
+- `config/app/` - Application configuration
+- `cmd/` - Initial Lambda function with its `lambda-config.pkl`
 - `deps.go` - Dependency injection setup
+
+With `-l`, `serverless.yml`, `package.json` (installed with pnpm), `pnpm-workspace.yaml` (security `overrides`, denied dependency build scripts), `config/sls/` and a `lambda-config.yml` per Lambda are created instead.
+
+Before the first deploy, set the collector config layer version of each stage in `otelConfigLayerVersions` (`service.pkl`): there is no shared layer yet and a stage without a version fails to evaluate.
 
 ---
 
@@ -148,7 +153,9 @@ For an HTTP Lambda:
 - `cmd/http/<lambda-name>/handler/` - Business logic
 - `cmd/http/<lambda-name>/handler/dtos/` - Request/response models
 - `cmd/http/<lambda-name>/handler/worker/` - Core processing logic
-- `cmd/http/<lambda-name>/lambda-config.yml` - Lambda-specific config
+- `cmd/http/<lambda-name>/lambda-config.pkl` - Lambda-specific config (`lambda-config.yml` in Serverless services)
+
+In a draft-deploy service (it has a `service.pkl`) functions are discovered by the `cmd/**/lambda-config.pkl` glob, so `service.pkl` is only edited when the first HTTP Lambda declares the HTTP API.
 
 ---
 
@@ -447,6 +454,11 @@ Before dispatching, `draft` reads (read only, `draft-deploy status --json` with 
 - Needs `gh`, authenticated with access to `Drafteame/api`.
 - `deploy:func` of a draft-deploy service is refused: the workflow deploys the whole service. Use `draft deploy:<stage> <service>`.
 - `deploy:prod` of a draft-deploy service is refused: prod is deployed only by CI (tag), with a progressive rollout. Serverless services keep their current prod behavior.
+
+Serverless services (`deploy:<stage>` and `deploy:func:<stage>`):
+- Dependencies are installed with `pnpm install` when the service has a `pnpm-lock.yaml`, with `npm install` otherwise (skipped without `package.json`).
+- With `serverless.pkl` and `PklProject`, `STAGE=<stage> pkl eval -f json -o serverless.json --project-dir . serverless.pkl` renders the config and sls runs with `--config serverless.json`. Without them, `serverless.yml` is used as before.
+- `deploy:func` uploads the zip to the `ServerlessDeploymentBucket` of the stack (`<service>-<stage>`) under `manual-deploy/<function>/<timestamp>.zip`, updates the function from S3, deletes the object and waits for `function-updated` before publishing the version and moving the alias.
 
 ---
 
