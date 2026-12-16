@@ -3,6 +3,7 @@ package deploy
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/Drafteame/draft/internal/pkg/files"
 	"github.com/Drafteame/draft/internal/pkg/log"
@@ -36,8 +37,8 @@ func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 			continue
 		}
 
-		if opts.Safe {
-			results = append(results, DeployResult{Name: arg, Err: fmt.Errorf("--safe applies only to draft-deploy services: %s is deployed with Serverless", arg)})
+		if flags := opts.draftDeployFlags(); len(flags) > 0 {
+			results = append(results, DeployResult{Name: arg, Err: fmt.Errorf("%s apply only to draft-deploy services: %s is deployed with Serverless", strings.Join(flags, ", "), arg)})
 			continue
 		}
 

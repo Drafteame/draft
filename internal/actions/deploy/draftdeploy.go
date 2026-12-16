@@ -18,7 +18,7 @@ import (
 // api repository for the current branch instead.
 const (
 	workflowRepo = "Drafteame/api"
-	workflowFile = "deploy_manual_all.yml"
+	workflowFile = "deploy_manual_v3.yml"
 	// workflowRef is where the workflow file runs from: the workflow validates its own ref (prod needs main) and takes the
 	// branch to deploy as an input.
 	workflowRef = "main"
@@ -33,10 +33,89 @@ var runURLPattern = regexp.MustCompile(`https://github\.com/` + regexp.QuoteMeta
 type Options struct {
 	// Watch follows the dispatched run with `gh run watch` and ends with its exit code.
 	Watch bool
-	// Safe dispatches the workflow with deploy_mode=safe: dev watches CloudWatch for 60 s after 100% and rolls back on an error.
+	// Safe dispatches the workflow with safe_deploy=true: dev watches CloudWatch for 60 s after 100% and rolls back on an error.
 	Safe bool
 	// Yes skips the question asked before replacing a version someone else deployed recently.
 	Yes bool
+	// Params are the optional draft-deploy parameters of the workflow. Empty means "what service.pkl says": nothing is sent.
+	Params DeployParams
+}
+
+// DeployParams are the inputs of the "Manual deploy (V3)" workflow that tune a draft-deploy deploy. Generally none is needed: an
+// empty value is not sent and the service's own value (service.pkl, engine defaults) applies. The values are strings as typed;
+// draft-deploy validates them.
+type DeployParams struct {
+	// Functions limits the deploy to these functions; empty deploys the whole service.
+	Functions []string
+
+	Strategy               string
+	Steps                  string
+	StepSeconds            string
+	BakeSeconds            string
+	WatchSeconds           string
+	ErrorThreshold         string
+	MinInvocations         string
+	EvaluationSeconds      string
+	MetricsDelaySeconds    string
+	TrafficLookbackSeconds string
+	Concurrency            string
+	KeepVersions           string
+	WaitBusy               string
+	Reason                 string
+
+	AllowOlder bool
+	DryRun     bool
+}
+
+// input is one workflow input and the flag it comes from.
+type input struct{ name, flag, value string }
+
+// inputs lists the parameters that are set, in the order the workflow declares them. Empty values are left out.
+func (p DeployParams) inputs() []input {
+	all := []input{
+		{"functions", "--functions", strings.Join(p.Functions, ",")},
+		{"strategy", "--strategy", p.Strategy},
+		{"steps", "--steps", p.Steps},
+		{"step_seconds", "--step-seconds", p.StepSeconds},
+		{"bake_seconds", "--bake-seconds", p.BakeSeconds},
+		{"watch_seconds", "--watch-seconds", p.WatchSeconds},
+		{"error_threshold", "--error-threshold", p.ErrorThreshold},
+		{"min_invocations", "--min-invocations", p.MinInvocations},
+		{"evaluation_seconds", "--evaluation-seconds", p.EvaluationSeconds},
+		{"metrics_delay_seconds", "--metrics-delay-seconds", p.MetricsDelaySeconds},
+		{"traffic_lookback_seconds", "--traffic-lookback-seconds", p.TrafficLookbackSeconds},
+		{"concurrency", "--concurrency", p.Concurrency},
+		{"keep_versions", "--keep-versions", p.KeepVersions},
+		{"wait_busy", "--wait-busy", p.WaitBusy},
+		{"reason", "--reason", p.Reason},
+	}
+	if p.AllowOlder {
+		all = append(all, input{"allow_older", "--allow-older", "true"})
+	}
+	if p.DryRun {
+		all = append(all, input{"dry_run", "--dry-run", "true"})
+	}
+
+	set := all[:0:0]
+	for _, in := range all {
+		if v := strings.TrimSpace(in.value); v != "" {
+			in.value = v
+			set = append(set, in)
+		}
+	}
+	return set
+}
+
+// draftDeployFlags lists the flags that only mean something for a draft-deploy service and were given (including --safe).
+func (o Options) draftDeployFlags() []string {
+	var flags []string
+	for _, in := range o.Params.inputs() {
+		flags = append(flags, in.flag)
+	}
+	if o.Safe {
+		flags = append(flags, "--safe")
+	}
+	return flags
 }
 
 // ExitError carries the exit code a command has to end with.
@@ -81,16 +160,6 @@ func rejectProd(env EnvConfig, svc service) error {
 		)
 	}
 	return nil
-}
-
-// rejectFunctions refuses deploy:func for a draft-deploy service: the workflow deploys the whole service.
-func rejectFunctions(env EnvConfig, svc service) error {
-	stage := env.Stage()
-	return fmt.Errorf(
-		"%s is deployed with draft-deploy: deploying single functions is not available; the %q workflow deploys the whole service. "+
-			"Push your branch and run `draft deploy:%s %s`",
-		svc.Name, "Manual redeploy (V2)", stage, svc.Name,
-	)
 }
 
 // preflightBranch checks that the branch the workflow will deploy is the code at hand: the repository is the one the workflow
@@ -156,9 +225,9 @@ func shortSHA(s string) string {
 	return s
 }
 
-// workflowArgs is the `gh workflow run` command line: stage, the branch as version and the SERVICE_NAME, no groups. safe adds
-// deploy_mode=safe; without it the input is not sent and the workflow default (fast) applies.
-func workflowArgs(stage, branch, serviceName string, safe bool) []string {
+// workflowArgs is the `gh workflow run` command line: stage, the branch as version, the SERVICE_NAME and only the parameters that
+// are set. safe adds safe_deploy=true; without it, and without the optional parameters, the workflow defaults apply.
+func workflowArgs(stage, branch, serviceName string, opts Options) []string {
 	args := []string{
 		"workflow", "run", workflowFile,
 		"--repo", workflowRepo,
@@ -167,15 +236,25 @@ func workflowArgs(stage, branch, serviceName string, safe bool) []string {
 		"-f", "version=" + branch,
 		"-f", "service=" + serviceName,
 	}
-	if safe {
-		args = append(args, "-f", "deploy_mode=safe")
+	for _, in := range opts.Params.inputs() {
+		args = append(args, "-f", in.name+"="+in.value)
+	}
+	if opts.Safe {
+		args = append(args, "-f", "safe_deploy=true")
 	}
 	return args
 }
 
 // runTitle is the run-name of the workflow for these inputs.
-func runTitle(stage, serviceName, branch string) string {
-	return fmt.Sprintf("Manual redeploy: (%s) %s %s", stage, serviceName, branch)
+func runTitle(stage, serviceName, branch string, p DeployParams) string {
+	title := fmt.Sprintf("Manual deploy V3: (%s) %s %s", stage, serviceName, branch)
+	if fns := strings.TrimSpace(strings.Join(p.Functions, ",")); fns != "" {
+		title += " [" + fns + "]"
+	}
+	if p.DryRun {
+		title += " (dry run)"
+	}
+	return title
 }
 
 // dispatchWorkflow checks the branch, dispatches the workflow, prints the link to the run and, with Watch, follows it.
@@ -193,17 +272,20 @@ func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 	}
 
 	stage := env.Stage()
-	if err := confirmOverwrite(env, serviceName, branch, opts.Yes); err != nil {
-		return err
+	// A dry run replaces nothing, so there is nothing to ask about.
+	if !opts.Params.DryRun {
+		if err := confirmOverwrite(env, serviceName, branch, opts.Yes); err != nil {
+			return err
+		}
 	}
 	log.Infof("Dispatching %s (%s) for %s on %s...", workflowFile, workflowRepo, serviceName, branch)
 	dispatchedAt := now()
-	out, err := runCmd("gh", workflowArgs(stage, branch, serviceName, opts.Safe)...)
+	out, err := runCmd("gh", workflowArgs(stage, branch, serviceName, opts)...)
 	if err != nil {
 		return fmt.Errorf("dispatching the workflow: %w", err)
 	}
 
-	url, id := findRun(out, stage, serviceName, branch, dispatchedAt)
+	url, id := findRun(out, stage, serviceName, branch, opts.Params, dispatchedAt)
 	if url == "" {
 		log.Warnf("Dispatched, but the run link was not found: see https://github.com/%s/actions/workflows/%s", workflowRepo, workflowFile)
 		if opts.Watch {
@@ -229,12 +311,12 @@ func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 
 // findRun returns the URL and id of the dispatched run: the one `gh workflow run` printed, else the newest dispatch of the
 // workflow that has the run-name of these inputs and started after dispatchedAt.
-func findRun(dispatchOutput, stage, serviceName, branch string, dispatchedAt time.Time) (url, id string) {
+func findRun(dispatchOutput, stage, serviceName, branch string, params DeployParams, dispatchedAt time.Time) (url, id string) {
 	if m := runURLPattern.FindStringSubmatch(dispatchOutput); m != nil {
 		return m[0], m[1]
 	}
 
-	title := runTitle(stage, serviceName, branch)
+	title := runTitle(stage, serviceName, branch, params)
 	for i := range runLookups {
 		if i > 0 {
 			sleep(runLookupEvery)
