@@ -1,3 +1,9 @@
+## v1.34.0 (2026-12-16)
+
+
+- chore(ci): update vendor hash for version 1.34.0
+- feat(deploy): dispatch Manual deploy V3 with draft-deploy parameters and functions (#235)
+
 ## v1.33.0 (2026-12-15)
 
 
