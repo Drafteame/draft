@@ -31,12 +31,14 @@ The tool is chosen from deploy.type in the service deploy.yml, for this stage:
                                   involves and for the optional flags). draft-deploy deploys one
                                   function at a time and refuses --function for a service with HTTP
                                   API routes. In prod it is refused: prod is deployed only by CI.
+  ecs-go                          An error: an ECS service has no functions; deploy the whole
+                                  service with draft deploy:%s.
 Any other deploy.type is an error.
 
 Examples:
   draft deploy:func:%s gamestats storegamestats
   draft deploy:func:%s gamestats storegamestats otherlambda
-  draft deploy:func:%s services/gamestats storegamestats`, stage, stage, stage, stage, stage),
+  draft deploy:func:%s services/gamestats storegamestats`, stage, stage, stage, stage, stage, stage),
 		Args: cobra.MinimumNArgs(2),
 		Run: func(c *cobra.Command, args []string) {
 			common.ChDir(c)
@@ -63,9 +65,10 @@ func NewServiceCmd(env deployaction.EnvConfig) *cobra.Command {
 		Short: fmt.Sprintf("Deploy one or more services to %s", stage),
 		Long: fmt.Sprintf(`Deploy services to %s without changing directories.
 
-Accepts service names (serverless.yml service: or service.pkl name) or paths.
-Searches the git repository root to resolve service names. If the same name is
-declared by both a serverless.yml and a service.pkl, deploy.yml decides.
+Accepts service names (serverless.yml service:, service.pkl name, or the
+SERVICE_NAME of an ecs-go deploy.yml) or paths. Searches the git repository root
+to resolve service names. If the same name is declared by several of them,
+deploy.yml decides.
 
 The tool is chosen from deploy.type in the service deploy.yml, for this stage
 (a string, or a map by stage):
@@ -88,6 +91,22 @@ The tool is chosen from deploy.type in the service deploy.yml, for this stage
                                   without them service.pkl and the engine defaults apply. A flag
                                   you set is sent to the workflow, which passes it to draft-deploy
                                   for that run only; draft-deploy validates the values.
+  ecs-go                          Not deployed from this machine either: the "Manual redeploy (V2)"
+                                  workflow of Drafteame/api (deploy_manual_all.yml) is dispatched
+                                  for the current branch, with the same branch checks, and only
+                                  stage, version and service (deploy.envs.SERVICE_NAME) are sent.
+                                  CI builds the image sha-<commit>, writes it to SSM and applies
+                                  Terraform. Needs gh, authenticated, and an AWS session of the
+                                  stage profile. Refused in prod (only CI deploys it), in a stage
+                                  with deploy.skip.<stage>: true, and with any draft-deploy flag
+                                  (--dry-run would not stop an ECS deploy); --watch and --yes work.
+                                  Before dispatching it reads, for every ECS service of
+                                  deploy.matrix.SERVICE, the image in SSM (/ecs/<stage>/<name>/image)
+                                  and its sha-<commit> tag in ECR (read only). If that image was
+                                  deployed in the last 2 hours and its commit is neither on main
+                                  nor in the branch being deployed, it asks "Overwrite? [y/N]",
+                                  naming the commit and its pull request. If it cannot be read it
+                                  warns and asks anyway. --yes skips the question.
 Any other value is an error and nothing is deployed.
 
 Examples:
@@ -127,17 +146,18 @@ Examples:
 	return cmd
 }
 
-// addDraftDeployFlags adds the flags of a draft-deploy dispatch. They only apply to draft-deploy services (a Serverless service
-// is an error when one is set). Generally none of them is needed: unset, the service's own values apply. withFunctions adds
-// --functions, which deploy:func gets from its arguments instead.
+// addDraftDeployFlags adds the flags of a workflow dispatch. --watch and --yes apply to draft-deploy and ecs-go services; the
+// others only to draft-deploy services (a Serverless or ECS service is an error when one is set). Generally none of them is
+// needed: unset, the service's own values apply. withFunctions adds --functions, which deploy:func gets from its arguments
+// instead.
 func addDraftDeployFlags(cmd *cobra.Command, opts *deployaction.Options, withFunctions bool) {
 	f := cmd.Flags()
 	p := &opts.Params
 
 	f.BoolVar(&opts.Watch, "watch", false,
-		"Follow the dispatched workflow run until it ends and exit with its code (draft-deploy services only)")
+		"Follow the dispatched workflow run until it ends and exit with its code (draft-deploy and ecs-go services)")
 	f.BoolVarP(&opts.Yes, "yes", "y", false,
-		"Do not ask before replacing a version someone else deployed (not from main) or that was rolled back in the last 2 hours (draft-deploy services only)")
+		"Do not ask before replacing a recent deploy of someone else's code, or a recent rollback (draft-deploy and ecs-go services; see the help)")
 
 	const generally = "Generally leave unset (service.pkl decides). "
 	if withFunctions {

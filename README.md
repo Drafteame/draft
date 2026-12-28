@@ -432,11 +432,12 @@ draft invoke --body-file event.json path/to/lambda
 | absent, empty, or no entry for the stage | Serverless from this machine (unchanged) | Serverless (unchanged) |
 | `serverless-go` | Serverless from this machine (unchanged) | Serverless (unchanged) |
 | `draft-deploy` | dispatches the "Manual deploy (V3)" workflow of `Drafteame/api` | dispatches the same workflow with `functions` |
+| `ecs-go` | dispatches the "Manual redeploy (V2)" workflow of `Drafteame/api` | error: an ECS service has no functions |
 | anything else | error, nothing is deployed | error, nothing is deployed |
 
 `deploy.type` is either a string (`type: serverless-go`) or a map by stage (`type: { dev: draft-deploy, feature: serverless-go, prod: serverless-go }`), resolved like CI does.
 
-A service name is found in a `serverless.yml` (`service:`) or a `service.pkl` (`name = "..."`); if both declare it, `deploy.yml` decides which one is used.
+A service name is found in a `serverless.yml` (`service:`), a `service.pkl` (`name = "..."`) or, for an ECS service, a `deploy.yml` of type `ecs-go` (`envs.SERVICE_NAME`); if several declare it, `deploy.yml` decides which one is used. `.worktrees` and `.claude` (where `.claude/worktrees` keeps copies of the repository) are not searched.
 
 ```bash
 draft deploy:dev usertracking            # tool chosen from deploy.yml
@@ -469,6 +470,19 @@ All of them apply only to draft-deploy services: with a Serverless service they 
 - Needs `gh`, authenticated with access to `Drafteame/api`.
 - `deploy:func` of a draft-deploy service is refused: the workflow deploys the whole service. Use `draft deploy:<stage> <service>`.
 - `deploy:prod` of a draft-deploy service is refused: prod is deployed only by CI (tag), with a progressive rollout. Serverless services keep their current prod behavior.
+
+ECS services (`deploy.type: ecs-go`, deployed by backend-ci's `ecs-go` preset) are not deployed from a laptop either: CI builds the image, pushes it as `sha-<commit>`, writes it to SSM and dispatches the Terraform apply of infra-draftea. `draft deploy:<stage>` runs `gh workflow run deploy_manual_all.yml --repo Drafteame/api --ref main -f stage=<stage> -f version=<branch> -f service=<SERVICE_NAME>` ("Manual redeploy (V2)", the manual workflow that deploys them; V3 only takes draft-deploy services), with the same branch checks as draft-deploy, prints the link to the run and, with `--watch`, follows it (the run waits for the ECS rollout).
+
+```bash
+draft deploy:dev services/vss-writer-sportradar-mx          # or by SERVICE_NAME: draft deploy:dev vss-writer-sportradar-mx
+draft deploy:dev services/vss-writer-sportradar-mx --watch  # follow the run and exit with its code
+```
+
+- Before dispatching, `draft` reads, for each ECS service of `deploy.matrix.SERVICE` (`$STAGE` replaced), the image in SSM `/ecs/<stage>/<ECS name without -<stage>>/image` and the commit of its `sha-<commit>` tag in ECR (read only, with the stage profile, `us-east-2`). If that image was written in the last 2 hours and its commit is neither on `main` nor in the branch being deployed (`gh api repos/Drafteame/api/compare/<commit>...<ref>`), it asks once, for all of them, `<ECS name> in <stage> is running commit <sha> (<PR url> by <person>), which is neither on main nor in <branch>, deployed <N> min ago. Overwrite? [y/N]` and dispatches only on `y`. SSM does not record who deployed (always the CI user), so the question names the pull request of the commit (same lookup as draft-deploy). If SSM or ECR cannot be read (for example an expired AWS session) it warns and asks anyway. `--yes` skips the check and the question.
+- Needs `gh`, authenticated, and an AWS session of the stage profile (`draftea-<stage>`) for the check.
+- `deploy:<stage>` is refused when `deploy.yml` sets `deploy.skip.<stage>: true` (the workflow would succeed without deploying anything), and so is `deploy:prod` (prod is deployed only by CI) and `deploy:func:<stage>`.
+- The draft-deploy flags (`--safe`, `--dry-run`, `--strategy` and the rest) are an error: the workflow's `cli_dry_run` only reaches draft-deploy, so an ECS run would deploy anyway. `--watch` and `--yes` work.
+- Nothing else is sent: `groups`, `cli_dry_run`, `force_deploy` and `deploy_freeze_bypass` keep their defaults.
 
 Serverless services (`deploy:<stage>` and `deploy:func:<stage>`):
 - Dependencies are installed with `pnpm install` when the service has a `pnpm-lock.yaml`, with `npm install` otherwise (skipped without `package.json`).

@@ -16,12 +16,17 @@ const deployRegion = "us-east-2"
 // DeployFunction packages and deploys one or more Lambda functions using the given env config.
 // Serverless services are packaged with sls and updated through the AWS CLI; draft-deploy
 // services dispatch the "Manual deploy (V3)" workflow with these functions, since their aliases
-// are only moved by draft-deploy, in the workflow.
+// are only moved by draft-deploy, in the workflow. ECS services have no functions: an error.
 // serviceArg can be a service name or a path. All functions must belong to the same service.
 func DeployFunction(env EnvConfig, serviceArg string, functionNames []string, opts Options) error {
 	svc, err := resolveService(serviceArg, env.Stage())
 	if err != nil {
 		return err
+	}
+
+	if svc.Tool == toolECS {
+		return fmt.Errorf("%s is deployed to ECS (%s) and has no functions: deploy the whole service with draft deploy:%s",
+			svc.Name, typeECSGo, env.Stage())
 	}
 
 	if svc.Tool == toolDraftDeploy {

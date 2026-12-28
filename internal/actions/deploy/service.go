@@ -32,8 +32,12 @@ func DeployService(env EnvConfig, args []string, opts Options) []DeployResult {
 			continue
 		}
 
-		if svc.Tool == toolDraftDeploy {
+		switch svc.Tool {
+		case toolDraftDeploy:
 			results = append(results, DeployResult{Name: arg, Err: deployDraftDeployService(env, svc, opts)})
+			continue
+		case toolECS:
+			results = append(results, DeployResult{Name: arg, Err: deployECSService(env, svc, opts)})
 			continue
 		}
 
@@ -150,18 +154,23 @@ func deployPklService(env EnvConfig, absPath, accountID, syncSecretsDry string) 
 
 // validateServiceDir checks whether a service is eligible for deployment.
 // Returns (true, nil) if it should be skipped (.deployignore present),
-// (false, err) if its config file (serverless.yml or service.pkl) is missing,
-// or (false, nil) if ready to deploy.
+// (false, err) if the file its tool needs (serverless.yml, service.pkl or
+// Dockerfile) is missing, or (false, nil) if ready to deploy.
 func validateServiceDir(svc service) (skip bool, err error) {
 	if files.Exists(filepath.Join(svc.Dir, ".deployignore")) {
 		return true, nil
 	}
-	file := serverlessFile
-	if svc.Tool == toolDraftDeploy {
+	var file string
+	switch svc.Tool {
+	case toolDraftDeploy:
 		file = pklServiceFile
-	}
-	if svc.Tool == toolServerless && usesPkl(svc.Dir) {
-		return false, nil
+	case toolECS:
+		file = dockerfile // the ecs-go preset builds the image with `docker build .` in the service folder
+	default:
+		if usesPkl(svc.Dir) {
+			return false, nil
+		}
+		file = serverlessFile
 	}
 	if !files.Exists(filepath.Join(svc.Dir, file)) {
 		return false, fmt.Errorf("%s not found in %s", file, svc.Dir)

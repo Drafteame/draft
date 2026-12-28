@@ -83,7 +83,7 @@ func TestFindRunMatchesTheTitleWithFunctionsAndDryRun(t *testing.T) {
 	  {"databaseId": 2, "displayTitle": "Manual deploy V3: (dev) usertracking feat/live [fn1] (dry run)", "url": "https://github.com/Drafteame/api/actions/runs/2", "createdAt": "2026-12-14T10:00:08Z"}
 	]`
 	p := DeployParams{Functions: []string{"fn1"}, DryRun: true}
-	if url, id := findRun("", "dev", "usertracking", "feat/live", p, now()); id != "2" || !strings.HasSuffix(url, "/2") {
+	if url, id := findRun("", draftDeployWorkflow, runTitle("dev", "usertracking", "feat/live", p), now()); id != "2" || !strings.HasSuffix(url, "/2") {
 		t.Fatalf("got %q %q", url, id)
 	}
 }
