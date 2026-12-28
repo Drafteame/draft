@@ -24,7 +24,7 @@ task hooks
 The project uses `go install` for distribution. Build artifacts are managed in `.bin/` directories (ignored by git).
 
 ### Testing
-Run `go test ./...`. Tests exist for templates (`internal/templates`) and db:connect config resolution (`internal/actions/db/connect`).
+Run `go test ./...`. Tests exist for templates (`internal/templates`), db:connect (`internal/actions/db/connect`: config resolution, tunnel probe, IAM token, MemoryDB secret) and AWS helpers (`internal/pkg/aws`).
 
 ### Running Draft Commands
 ```bash
@@ -62,6 +62,7 @@ draft db:connect start <type> <name>                 # Start a tunnel (type: pos
 draft db:connect start postgres turbo-dev            # Connect to turbo postgres in dev
 draft db:connect start postgres turbo-prod --port 5540  # Connect with local port override
 draft db:connect start postgres turbo-dev            # Postgres also gets an RDS IAM auth token into .pgpass (re-run to refresh)
+draft db:connect start redis osb-validation-state-dev  # MemoryDB (memorydb: true): host/port/user from its secret, prints the redis-cli command
 draft db:connect stop postgres turbo-dev             # Stop a specific tunnel
 draft db:connect stop postgres                       # Stop all postgres tunnels
 draft db:connect stop --all                          # Stop all active tunnels
@@ -263,12 +264,13 @@ cmd/commands/db/connect/
 
 internal/actions/db/connect/
   connect.go    ← shared types (ConnConfig, ResolvedConnection, RuntimeEntry, etc.)
-  config.go     ← loadConfig(), ResolveConnection(), buildHost(), splitServiceEnv()
+  config.go     ← loadConfig(), ResolveConnection(), buildHost(), validateInstance(), displayHost(), splitServiceEnv()
   runtime.go    ← loadRuntimeState(), saveRuntimeState(), isProcessAlive()
   exec.go       ← launchTunnel(), waitForTunnel(), checkPortFree()
   list.go       ← List() — enumerates all type×instance×env combinations
   status.go     ← Status() — reads state, verifies PIDs live, cleans dead entries
-  start.go      ← Start(StartInput) — resolves config, checks port, launches tunnel, optionally issues IAM token
+  start.go      ← Start(StartInput) — resolves config, reads the MemoryDB secret, checks port, launches tunnel, optionally issues IAM token
+  memorydb.go   ← memoryDBSecretName(), resolveMemoryDB() (secret via internal/pkg/aws/secretsmanager.go), memoryDBConnectCommand()
   stop.go       ← Stop(StopInput) — stopAll / stopByType / stopOne + killEntry() (removes .pgpass entry)
   iam.go        ← issueIAMToken(), refreshToken(), generateAuthToken() (SDK signer via internal/pkg/aws/rds.go), resolveIAMUser()
   pgpass.go     ← pgpassPath() ($PGPASSFILE or ~/.pgpass), upsertPgpassEntry(), removePgpassEntry(), escapePgpass()
@@ -280,6 +282,7 @@ Key behaviors:
 - **Lazy state cleanup**: dead entries (idle timeout, manual kill) are cleaned from state on next `status` or `start` call, together with their `.pgpass` entry — no background monitor needed
 - **Session logs**: `aws ssm` stdout/stderr go to `~/.draft/dbconnect-logs/<type>_<name>.log` (a file, not a pipe, so the detached tunnel survives `draft` exiting); the log tail is embedded in startup errors
 - **Connection name convention**: `{service}-{env}` (e.g. `turbo-dev`, `turbo-prod`) — `splitServiceEnv()` parses it back into service + env at resolution time
+- **MemoryDB (redis instance with `memorydb: true`)**: the cluster comes from `infra-draftea/aws/memorydb`, which names it `{service}-{env}` and stores its connection in the secret `memorydb-{service}-{env}` (`ADDR`, `PORT`, `USER`, `PASS`, all strings). `ResolveConnection` leaves `Host` empty and sets `Secret`; `start` reads the secret (bastion profile/region, `getSecretString` is a package var stubbed in tests) before launching anything and takes `Host` from `ADDR`, `RemotePort` from `PORT` (empty keeps the default) and the ACL user from `USER`. `PASS` is never decoded and decoding errors never quote the secret. `start` prints `REDISCLI_AUTH="$(aws secretsmanager get-secret-value … | jq -r .PASS)" redis-cli -p <port> --tls --insecure --user <user>` (just `redis-cli -p <port> --tls --insecure` when `USER` is empty, open-access) and a `READONLY` hint: the cluster endpoint resolves to every node and a replica answers `MOVED` otherwise. `list` makes no AWS call and shows `secret:memorydb-{service}-{env}` as the host. Nothing extra on `stop`
 - **IAM auth (postgres, always on)**: postgres tunnels target the RDS Proxy with IAM auth (`proxy-{service}-{env}-iam.proxy-{clusters.rds}`), which rejects passwords. `start` signs the token locally with the AWS SDK (`aws.GenerateRDSAuthToken` in `internal/pkg/aws/rds.go`, module `feature/rds/auth`) using the bastion profile/region, the proxy host and the remote port, then writes `localhost:<local_port>:*:<user>:<token>` to the password file (`:` and `\` escaped, file mode 0600). Tokens are valid for new logins during 15 minutes; `start` on an already running postgres tunnel only refreshes the token (`refreshToken()`); for other engines it is an error. The user is always `DRAFTEA_EMAIL` (exported by home-manager from `identity.nix`, set with `hms-set-email`); no override flag, no prompt, no config file fallback, by design. `RuntimeEntry.IAMUser` records the user so `stop` removes the entry. `generateRDSAuthToken` is a package var stubbed in tests
 
 ## Configuration Files
@@ -322,6 +325,9 @@ connections:       # instances per engine type
       - name: api-cache
         serverless: true                 # redis only, applies to every env
         local_ports: { dev: 56150, prod: 56151 }
+      - name: osb-validation-state
+        memorydb: true                   # redis only; host/port/user from secret memorydb-{name}-{env}
+        local_ports: { dev: 56160, prod: 56161 }
   mongo: ...
 ```
 
@@ -329,6 +335,7 @@ Host is built at runtime per engine:
 - **Postgres**: `proxy-{name}-{env}-iam.proxy-{clusters.rds}` (RDS Proxy with IAM auth)
 - **Redis**: `{name}-{env}.{clusters.cache}`
 - **Redis (serverless)**: `{name}-{env}-{clusters.cache_serverless}` (error if `cache_serverless` is unset; `serverless` on postgres/mongo is a validation error)
+- **Redis (MemoryDB)**: not built; `ADDR`/`PORT` of the secret `memorydb-{name}-{env}`, read on `start` (`memorydb` on postgres/mongo, or together with `serverless`, is a validation error)
 - **MongoDB**: `draftea-{env}-maincluster.cluster-{clusters.docdb}`
 
 ## Code Standards

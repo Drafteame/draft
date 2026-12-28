@@ -37,6 +37,9 @@ connections:
       - name: bad-pg
         serverless: true
         local_ports: { dev: 56002 }
+      - name: bad-pg-memdb
+        memorydb: true
+        local_ports: { dev: 56003 }
   redis:
     instances:
       - name: turbo-cache
@@ -47,6 +50,13 @@ connections:
       - name: dev-only-cache
         serverless: true
         local_ports: { dev: 56160 }
+      - name: osb-validation-state
+        memorydb: true
+        local_ports: { dev: 56170, prod: 56171 }
+      - name: both-cache
+        serverless: true
+        memorydb: true
+        local_ports: { dev: 56172 }
   mongo:
     instances:
       - name: main
@@ -71,29 +81,35 @@ func TestResolveConnection(t *testing.T) {
 		connName       string
 		wantHost       string
 		wantServerless bool
+		wantMemoryDB   bool
+		wantSecret     string
+		wantRemotePort int
 		wantLocalPort  int
 		wantErr        string
 	}{
 		{
-			name:          "postgres unchanged",
-			dbType:        "postgres",
-			connName:      "turbo-dev",
-			wantHost:      "proxy-turbo-dev-iam.proxy-aaa.us-east-2.rds.amazonaws.com",
-			wantLocalPort: 56000,
+			name:           "postgres unchanged",
+			dbType:         "postgres",
+			connName:       "turbo-dev",
+			wantHost:       "proxy-turbo-dev-iam.proxy-aaa.us-east-2.rds.amazonaws.com",
+			wantRemotePort: 5432,
+			wantLocalPort:  56000,
 		},
 		{
-			name:          "mongo unchanged",
-			dbType:        "mongo",
-			connName:      "main-prod",
-			wantHost:      "draftea-prod-maincluster.cluster-fff.us-east-2.docdb.amazonaws.com",
-			wantLocalPort: 56201,
+			name:           "mongo unchanged",
+			dbType:         "mongo",
+			connName:       "main-prod",
+			wantHost:       "draftea-prod-maincluster.cluster-fff.us-east-2.docdb.amazonaws.com",
+			wantRemotePort: 27017,
+			wantLocalPort:  56201,
 		},
 		{
-			name:          "redis regular",
-			dbType:        "redis",
-			connName:      "turbo-cache-dev",
-			wantHost:      "turbo-cache-dev.6erhpv.0001.use2.cache.amazonaws.com",
-			wantLocalPort: 56100,
+			name:           "redis regular",
+			dbType:         "redis",
+			connName:       "turbo-cache-dev",
+			wantHost:       "turbo-cache-dev.6erhpv.0001.use2.cache.amazonaws.com",
+			wantRemotePort: 6379,
+			wantLocalPort:  56100,
 		},
 		{
 			name:           "redis serverless",
@@ -101,7 +117,38 @@ func TestResolveConnection(t *testing.T) {
 			connName:       "api-cache-dev",
 			wantHost:       "api-cache-dev-6erhpv.serverless.use2.cache.amazonaws.com",
 			wantServerless: true,
+			wantRemotePort: 6379,
 			wantLocalPort:  56150,
+		},
+		{
+			name:           "redis memorydb: host left to the secret",
+			dbType:         "redis",
+			connName:       "osb-validation-state-dev",
+			wantMemoryDB:   true,
+			wantSecret:     "memorydb-osb-validation-state-dev",
+			wantRemotePort: 6379,
+			wantLocalPort:  56170,
+		},
+		{
+			name:           "redis memorydb needs no cluster suffix",
+			dbType:         "redis",
+			connName:       "osb-validation-state-prod",
+			wantMemoryDB:   true,
+			wantSecret:     "memorydb-osb-validation-state-prod",
+			wantRemotePort: 6379,
+			wantLocalPort:  56171,
+		},
+		{
+			name:     "memorydb on postgres is rejected",
+			dbType:   "postgres",
+			connName: "bad-pg-memdb-dev",
+			wantErr:  `postgres service "bad-pg-memdb" has memorydb set, but memorydb is only supported for redis`,
+		},
+		{
+			name:     "serverless and memorydb together are rejected",
+			dbType:   "redis",
+			connName: "both-cache-dev",
+			wantErr:  `redis service "both-cache" has both serverless and memorydb set: use only one`,
 		},
 		{
 			name:     "redis serverless without cache_serverless",
@@ -135,6 +182,9 @@ func TestResolveConnection(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantHost, got.Host)
 			assert.Equal(t, tt.wantServerless, got.Serverless)
+			assert.Equal(t, tt.wantMemoryDB, got.MemoryDB)
+			assert.Equal(t, tt.wantSecret, got.Secret)
+			assert.Equal(t, tt.wantRemotePort, got.RemotePort)
 			assert.Equal(t, tt.wantLocalPort, got.LocalPort)
 		})
 	}
@@ -192,6 +242,20 @@ func TestBuildHost(t *testing.T) {
 			wantErr:  true,
 		},
 		{
+			name:     "redis memorydb has no host in the config",
+			dbType:   "redis",
+			svc:      ServiceConfig{Name: "osb-validation-state", MemoryDB: true},
+			clusters: clusters,
+			wantErr:  true,
+		},
+		{
+			name:     "postgres memorydb rejected",
+			dbType:   "postgres",
+			svc:      ServiceConfig{Name: "turbo", MemoryDB: true},
+			clusters: clusters,
+			wantErr:  true,
+		},
+		{
 			name:     "mongo serverless rejected",
 			dbType:   "mongo",
 			svc:      ServiceConfig{Name: "main", Serverless: true},
@@ -220,4 +284,62 @@ func TestBuildHost(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestDisplayHost(t *testing.T) {
+	clusters := ClustersConfig{Cache: "6erhpv.0001.use2.cache.amazonaws.com"}
+
+	tests := []struct {
+		name    string
+		dbType  string
+		svc     ServiceConfig
+		want    string
+		wantErr string
+	}{
+		{
+			name:   "memorydb shows the secret the host is read from",
+			dbType: "redis",
+			svc:    ServiceConfig{Name: "osb-validation-state", MemoryDB: true},
+			want:   "secret:memorydb-osb-validation-state-dev",
+		},
+		{
+			name:   "regular redis shows the built host",
+			dbType: "redis",
+			svc:    ServiceConfig{Name: "turbo"},
+			want:   "turbo-dev.6erhpv.0001.use2.cache.amazonaws.com",
+		},
+		{
+			name:    "invalid flags are an error",
+			dbType:  "redis",
+			svc:     ServiceConfig{Name: "both", Serverless: true, MemoryDB: true},
+			wantErr: `redis service "both" has both serverless and memorydb set: use only one`,
+		},
+		{
+			name:    "memorydb on mongo is an error",
+			dbType:  "mongo",
+			svc:     ServiceConfig{Name: "main", MemoryDB: true},
+			wantErr: `mongo service "main" has memorydb set, but memorydb is only supported for redis`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := displayHost(tt.dbType, &tt.svc, "dev", clusters)
+
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestServiceKind(t *testing.T) {
+	assert.Equal(t, "-", ServiceConfig{}.kind("redis"))
+	assert.Equal(t, "serverless", ServiceConfig{Serverless: true}.kind("redis"))
+	assert.Equal(t, "memorydb", ServiceConfig{MemoryDB: true}.kind("redis"))
+	assert.Equal(t, "-", ServiceConfig{MemoryDB: true}.kind("postgres"))
 }
