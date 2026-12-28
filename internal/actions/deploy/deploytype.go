@@ -16,6 +16,7 @@ const deployFile = "deploy.yml"
 const (
 	typeServerlessGo = "serverless-go"
 	typeDraftDeploy  = "draft-deploy"
+	typeECSGo        = "ecs-go"
 )
 
 // tool is the deploy tool a service uses for a stage.
@@ -24,13 +25,18 @@ type tool int
 const (
 	toolServerless tool = iota
 	toolDraftDeploy
+	toolECS
 )
 
 func (t tool) String() string {
-	if t == toolDraftDeploy {
+	switch t {
+	case toolDraftDeploy:
 		return typeDraftDeploy
+	case toolECS:
+		return typeECSGo
+	default:
+		return "serverless"
 	}
-	return "serverless"
 }
 
 // deployTypeOf returns the raw deploy.type of the service in dir for stage, with
@@ -98,10 +104,12 @@ func toolForType(dir, stage, deployType string) (tool, error) {
 		return toolServerless, nil
 	case typeDraftDeploy:
 		return toolDraftDeploy, nil
+	case typeECSGo:
+		return toolECS, nil
 	default:
 		return 0, fmt.Errorf(
-			"unsupported deploy.type %q for stage %q in %s (supported: %s, %s)",
-			deployType, stage, filepath.Join(dir, deployFile), typeServerlessGo, typeDraftDeploy,
+			"unsupported deploy.type %q for stage %q in %s (supported: %s, %s, %s)",
+			deployType, stage, filepath.Join(dir, deployFile), typeServerlessGo, typeDraftDeploy, typeECSGo,
 		)
 	}
 }
@@ -138,4 +146,33 @@ func deployServiceName(dir string) (string, error) {
 		return "", fmt.Errorf("%s has no deploy.envs.SERVICE_NAME: the workflow selects the service by it", path)
 	}
 	return name, nil
+}
+
+// declaresECS tells whether the deploy.yml in dir deploys to ECS in some stage: deploy.type is ecs-go, or a map by stage with an
+// ecs-go entry.
+func declaresECS(dir string) bool {
+	content, err := os.ReadFile(filepath.Join(dir, deployFile))
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		Deploy struct {
+			Type yaml.Node `yaml:"type"`
+		} `yaml:"deploy"`
+	}
+	if yaml.Unmarshal(content, &doc) != nil {
+		return false
+	}
+	node := doc.Deploy.Type
+	switch node.Kind {
+	case yaml.ScalarNode:
+		return scalarType(&node) == typeECSGo
+	case yaml.MappingNode:
+		for i := 1; i < len(node.Content); i += 2 {
+			if v := node.Content[i]; v.Kind == yaml.ScalarNode && scalarType(v) == typeECSGo {
+				return true
+			}
+		}
+	}
+	return false
 }

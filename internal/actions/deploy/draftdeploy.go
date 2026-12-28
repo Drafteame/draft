@@ -14,11 +14,11 @@ import (
 )
 
 // Services deployed with draft-deploy are not deployed from a laptop: the recoverable mode needs a CI run (its run id owns the
-// lease, and a takeover asks GitHub whether that run is still alive). `draft` dispatches the manual redeploy workflow of the
-// api repository for the current branch instead.
+// lease, and a takeover asks GitHub whether that run is still alive). `draft` dispatches a manual deploy workflow of the api
+// repository for the current branch instead ("Manual deploy (V3)"; ECS services use "Manual redeploy (V2)", see ecs.go).
 const (
-	workflowRepo = "Drafteame/api"
-	workflowFile = "deploy_manual_v3.yml"
+	workflowRepo        = "Drafteame/api"
+	draftDeployWorkflow = "deploy_manual_v3.yml"
 	// workflowRef is where the workflow file runs from: the workflow validates its own ref (prod needs main) and takes the
 	// branch to deploy as an input.
 	workflowRef = "main"
@@ -151,66 +151,74 @@ var (
 	now   = time.Now
 )
 
-// rejectProd refuses a local prod deploy of a draft-deploy service: prod ships only from CI (tag), with a progressive rollout.
+// rejectProd refuses a local prod deploy of a draft-deploy or an ECS service: prod ships only from CI (tag), a draft-deploy
+// service with a progressive rollout.
 func rejectProd(env EnvConfig, svc service) error {
-	if svc.Tool == toolDraftDeploy && env.Stage() == "prod" {
+	if env.Stage() != "prod" {
+		return nil
+	}
+	switch svc.Tool {
+	case toolDraftDeploy:
 		return fmt.Errorf(
 			"%s is deployed with draft-deploy in prod: prod is deployed only by CI (tag), with a progressive rollout; it cannot be deployed from here",
 			svc.Name,
 		)
+	case toolECS:
+		return fmt.Errorf("%s is deployed to ECS (%s): prod is deployed only by CI (tag); it cannot be deployed from here", svc.Name, typeECSGo)
+	default:
+		return nil
 	}
-	return nil
 }
 
 // preflightBranch checks that the branch the workflow will deploy is the code at hand: the repository is the one the workflow
-// belongs to, nothing tracked is uncommitted and the remote branch is at the local HEAD. It returns the branch.
-func preflightBranch(dir string) (string, error) {
+// belongs to, nothing tracked is uncommitted and the remote branch is at the local HEAD. It returns the branch and its commit.
+func preflightBranch(dir string) (branch, head string, err error) {
 	remote, err := runCmd("git", "-C", dir, "remote", "get-url", "origin")
 	if err != nil {
-		return "", fmt.Errorf("reading the origin remote of %s: %w", dir, err)
+		return "", "", fmt.Errorf("reading the origin remote of %s: %w", dir, err)
 	}
 	if !isWorkflowRepo(remote) {
-		return "", fmt.Errorf("origin of %s is %s, not %s: the workflow deploys that repository", dir, strings.TrimSpace(remote), workflowRepo)
+		return "", "", fmt.Errorf("origin of %s is %s, not %s: the workflow deploys that repository", dir, strings.TrimSpace(remote), workflowRepo)
 	}
 
-	branch, err := runCmd("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD")
+	branch, err = runCmd("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
-		return "", fmt.Errorf("reading the current branch: %w", err)
+		return "", "", fmt.Errorf("reading the current branch: %w", err)
 	}
 	branch = strings.TrimSpace(branch)
 	if branch == "" || branch == "HEAD" {
-		return "", fmt.Errorf("HEAD is detached: check out the branch to deploy")
+		return "", "", fmt.Errorf("HEAD is detached: check out the branch to deploy")
 	}
 
 	dirty, err := runCmd("git", "-C", dir, "status", "--porcelain", "--untracked-files=no")
 	if err != nil {
-		return "", fmt.Errorf("reading the working tree: %w", err)
+		return "", "", fmt.Errorf("reading the working tree: %w", err)
 	}
 	if strings.TrimSpace(dirty) != "" {
-		return "", fmt.Errorf("the working tree has uncommitted changes: the workflow deploys what is pushed; commit and push them first")
+		return "", "", fmt.Errorf("the working tree has uncommitted changes: the workflow deploys what is pushed; commit and push them first")
 	}
 
 	local, err := runCmd("git", "-C", dir, "rev-parse", "HEAD")
 	if err != nil {
-		return "", fmt.Errorf("reading HEAD: %w", err)
+		return "", "", fmt.Errorf("reading HEAD: %w", err)
 	}
 	local = strings.TrimSpace(local)
 
 	remoteHeads, err := runCmd("git", "-C", dir, "ls-remote", "--heads", "origin", "refs/heads/"+branch)
 	if err != nil {
-		return "", fmt.Errorf("reading %s on origin: %w", branch, err)
+		return "", "", fmt.Errorf("reading %s on origin: %w", branch, err)
 	}
 	remoteSHA, _, _ := strings.Cut(strings.TrimSpace(remoteHeads), "\t")
 	switch {
 	case remoteSHA == "":
-		return "", fmt.Errorf("branch %s is not pushed: push it first (git push -u origin %s)", branch, branch)
+		return "", "", fmt.Errorf("branch %s is not pushed: push it first (git push -u origin %s)", branch, branch)
 	case remoteSHA != local:
-		return "", fmt.Errorf(
+		return "", "", fmt.Errorf(
 			"HEAD (%s) is not what origin/%s has (%s): there are unpushed commits or the remote moved; push (or pull) first",
 			shortSHA(local), branch, shortSHA(remoteSHA),
 		)
 	}
-	return branch, nil
+	return branch, local, nil
 }
 
 func isWorkflowRepo(remote string) bool {
@@ -225,27 +233,30 @@ func shortSHA(s string) string {
 	return s
 }
 
-// workflowArgs is the `gh workflow run` command line: stage, the branch as version, the SERVICE_NAME and only the parameters that
-// are set. safe adds safe_deploy=true; without it, and without the optional parameters, the workflow defaults apply.
-func workflowArgs(stage, branch, serviceName string, opts Options) []string {
-	args := []string{
-		"workflow", "run", workflowFile,
-		"--repo", workflowRepo,
-		"--ref", workflowRef,
-		"-f", "stage=" + stage,
-		"-f", "version=" + branch,
-		"-f", "service=" + serviceName,
-	}
-	for _, in := range opts.Params.inputs() {
-		args = append(args, "-f", in.name+"="+in.value)
-	}
-	if opts.Safe {
-		args = append(args, "-f", "safe_deploy=true")
+// dispatchArgs is the `gh workflow run` command line of a workflow of the api repository with these name=value inputs.
+func dispatchArgs(file string, inputs []string) []string {
+	args := []string{"workflow", "run", file, "--repo", workflowRepo, "--ref", workflowRef}
+	for _, in := range inputs {
+		args = append(args, "-f", in)
 	}
 	return args
 }
 
-// runTitle is the run-name of the workflow for these inputs.
+// workflowArgs is the `gh workflow run` command line of "Manual deploy (V3)": stage, the branch as version, the SERVICE_NAME and
+// only the parameters that are set. safe adds safe_deploy=true; without it, and without the optional parameters, the workflow
+// defaults apply.
+func workflowArgs(stage, branch, serviceName string, opts Options) []string {
+	inputs := []string{"stage=" + stage, "version=" + branch, "service=" + serviceName}
+	for _, in := range opts.Params.inputs() {
+		inputs = append(inputs, in.name+"="+in.value)
+	}
+	if opts.Safe {
+		inputs = append(inputs, "safe_deploy=true")
+	}
+	return dispatchArgs(draftDeployWorkflow, inputs)
+}
+
+// runTitle is the run-name of "Manual deploy (V3)" for these inputs.
 func runTitle(stage, serviceName, branch string, p DeployParams) string {
 	title := fmt.Sprintf("Manual deploy V3: (%s) %s %s", stage, serviceName, branch)
 	if fns := strings.TrimSpace(strings.Join(p.Functions, ",")); fns != "" {
@@ -257,7 +268,7 @@ func runTitle(stage, serviceName, branch string, p DeployParams) string {
 	return title
 }
 
-// dispatchWorkflow checks the branch, dispatches the workflow, prints the link to the run and, with Watch, follows it.
+// dispatchWorkflow checks the branch, dispatches "Manual deploy (V3)", prints the link to the run and, with Watch, follows it.
 func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 	if err := rejectProd(env, svc); err != nil {
 		return err
@@ -266,7 +277,7 @@ func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 	if err != nil {
 		return err
 	}
-	branch, err := preflightBranch(svc.Dir)
+	branch, _, err := preflightBranch(svc.Dir)
 	if err != nil {
 		return err
 	}
@@ -278,24 +289,31 @@ func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 			return err
 		}
 	}
-	log.Infof("Dispatching %s (%s) for %s on %s...", workflowFile, workflowRepo, serviceName, branch)
+	log.Infof("Dispatching %s (%s) for %s on %s...", draftDeployWorkflow, workflowRepo, serviceName, branch)
+	return runWorkflow(workflowArgs(stage, branch, serviceName, opts), draftDeployWorkflow,
+		runTitle(stage, serviceName, branch, opts.Params), opts.Watch)
+}
+
+// runWorkflow runs the `gh workflow run` command line args of file, prints the link to the run (the one gh printed, else the one
+// whose run-name is title) and, with watch, follows it and ends with its exit code.
+func runWorkflow(args []string, file, title string, watch bool) error {
 	dispatchedAt := now()
-	out, err := runCmd("gh", workflowArgs(stage, branch, serviceName, opts)...)
+	out, err := runCmd("gh", args...)
 	if err != nil {
 		return fmt.Errorf("dispatching the workflow: %w", err)
 	}
 
-	url, id := findRun(out, stage, serviceName, branch, opts.Params, dispatchedAt)
+	url, id := findRun(out, file, title, dispatchedAt)
 	if url == "" {
-		log.Warnf("Dispatched, but the run link was not found: see https://github.com/%s/actions/workflows/%s", workflowRepo, workflowFile)
-		if opts.Watch {
+		log.Warnf("Dispatched, but the run link was not found: see https://github.com/%s/actions/workflows/%s", workflowRepo, file)
+		if watch {
 			return errors.New("the dispatched run was not found, so it cannot be watched")
 		}
 		return nil
 	}
 	log.Successf("Run: %s", url)
 
-	if !opts.Watch {
+	if !watch {
 		return nil
 	}
 	if err := streamCmd("gh", "run", "watch", id, "--repo", workflowRepo, "--exit-status"); err != nil {
@@ -310,18 +328,17 @@ func dispatchWorkflow(env EnvConfig, svc service, opts Options) error {
 }
 
 // findRun returns the URL and id of the dispatched run: the one `gh workflow run` printed, else the newest dispatch of the
-// workflow that has the run-name of these inputs and started after dispatchedAt.
-func findRun(dispatchOutput, stage, serviceName, branch string, params DeployParams, dispatchedAt time.Time) (url, id string) {
+// workflow file whose run-name is title and that started after dispatchedAt.
+func findRun(dispatchOutput, file, title string, dispatchedAt time.Time) (url, id string) {
 	if m := runURLPattern.FindStringSubmatch(dispatchOutput); m != nil {
 		return m[0], m[1]
 	}
 
-	title := runTitle(stage, serviceName, branch, params)
 	for i := range runLookups {
 		if i > 0 {
 			sleep(runLookupEvery)
 		}
-		out, err := runCmd("gh", "run", "list", "--repo", workflowRepo, "--workflow", workflowFile,
+		out, err := runCmd("gh", "run", "list", "--repo", workflowRepo, "--workflow", file,
 			"--event", "workflow_dispatch", "--limit", "10", "--json", "databaseId,displayTitle,url,createdAt")
 		if err != nil {
 			continue

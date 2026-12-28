@@ -66,15 +66,15 @@ func TestToolForType(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
 		want tool
-	}{{"", toolServerless}, {"serverless-go", toolServerless}, {"draft-deploy", toolDraftDeploy}} {
+	}{{"", toolServerless}, {"serverless-go", toolServerless}, {"draft-deploy", toolDraftDeploy}, {"ecs-go", toolECS}} {
 		got, err := toolForType("/svc", "dev", tc.in)
 		if err != nil || got != tc.want {
 			t.Fatalf("toolForType(%q) = %v, %v; want %v", tc.in, got, err, tc.want)
 		}
 	}
 
-	_, err := toolForType("/svc", "dev", "ecs-go")
-	if err == nil || !strings.Contains(err.Error(), `"ecs-go"`) || !strings.Contains(err.Error(), "supported") {
+	_, err := toolForType("/svc", "dev", "docker-ecs")
+	if err == nil || !strings.Contains(err.Error(), `"docker-ecs"`) || !strings.Contains(err.Error(), "supported") {
 		t.Fatalf("unknown type must be a clear error, got %v", err)
 	}
 }
@@ -110,9 +110,10 @@ func TestFindServiceByNameSlsAndPkl(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "services/sls/serverless.yml"), "service: alpha\n")
 	writeFile(t, filepath.Join(root, "services/pkl/service.pkl"), "amends \"x\"\nname = \"beta\"\n")
-	// Nested name inside a function must not count; worktrees are skipped.
+	// Nested name inside a function must not count; worktrees (.worktrees, .claude/worktrees) are skipped.
 	writeFile(t, filepath.Join(root, "services/nested/service.pkl"), "funcs {\n  name = \"beta\"\n}\n")
 	writeFile(t, filepath.Join(root, ".worktrees/x/services/pkl/service.pkl"), "name = \"beta\"\n")
+	writeFile(t, filepath.Join(root, ".claude/worktrees/y/services/pkl/service.pkl"), "name = \"beta\"\n")
 
 	got, err := findServiceByName(root, "beta")
 	if err != nil {
@@ -364,10 +365,10 @@ func TestDeployServiceRejectsProdWithoutRunningAnything(t *testing.T) {
 func TestDeployServiceUnknownTypeRunsNothing(t *testing.T) {
 	f := newFakeEnv(t)
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: ecs-go\n")
+	writeFile(t, filepath.Join(dir, "deploy.yml"), "deploy:\n  type: docker-ecs\n")
 
 	res := DeployService(DevEnv, []string{dir}, Options{})
-	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "ecs-go") || len(f.calls) != 0 {
+	if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "docker-ecs") || len(f.calls) != 0 {
 		t.Fatalf("unknown type must fail clearly and run nothing: %v %v", res[0].Err, f.calls)
 	}
 }
@@ -432,7 +433,7 @@ func TestFindRunFallsBackToTheRunList(t *testing.T) {
 	  {"databaseId": 2, "displayTitle": "Manual deploy V3: (dev) other feat/live", "url": "https://github.com/Drafteame/api/actions/runs/2", "createdAt": "2026-12-14T10:00:05Z"},
 	  {"databaseId": 3, "displayTitle": "Manual deploy V3: (dev) usertracking feat/live", "url": "https://github.com/Drafteame/api/actions/runs/3", "createdAt": "2026-12-14T10:00:07Z"}
 	]`
-	url, id := findRun("", "dev", "usertracking", "feat/live", DeployParams{}, now())
+	url, id := findRun("", draftDeployWorkflow, runTitle("dev", "usertracking", "feat/live", DeployParams{}), now())
 	if url != "https://github.com/Drafteame/api/actions/runs/3" || id != "3" {
 		t.Fatalf("got %q %q", url, id)
 	}
@@ -441,7 +442,7 @@ func TestFindRunFallsBackToTheRunList(t *testing.T) {
 func TestFindRunGivesUpAfterABoundedWait(t *testing.T) {
 	f := newFakeEnv(t)
 	f.answers["gh run list"] = "[]"
-	if url, _ := findRun("", "dev", "usertracking", "feat/live", DeployParams{}, now()); url != "" {
+	if url, _ := findRun("", draftDeployWorkflow, runTitle("dev", "usertracking", "feat/live", DeployParams{}), now()); url != "" {
 		t.Fatalf("found %q in an empty list", url)
 	}
 	if f.sleeps != runLookups-1 {
