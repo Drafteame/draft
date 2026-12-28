@@ -22,10 +22,17 @@ refreshes the token without restarting anything.
 The PostgreSQL user is your Draftea email, taken from DRAFTEA_EMAIL (set with
 hms-set-email).
 
+Redis instances marked memorydb are MemoryDB clusters: the host, port and ACL
+user are read from the Secrets Manager secret memorydb-<name> before the tunnel
+opens, and the printed redis-cli command reads the password from that secret
+itself, so it is never shown. Send READONLY first to read: the cluster endpoint
+can land on a replica.
+
 Examples:
   draft db:connect start postgres turbo-dev
   draft db:connect start postgres turbo-dev --port 15432
-  draft db:connect start redis api-cache-dev`,
+  draft db:connect start redis api-cache-dev
+  draft db:connect start redis osb-validation-state-dev`,
 	Args: cobra.ExactArgs(2),
 	Run:  run,
 }

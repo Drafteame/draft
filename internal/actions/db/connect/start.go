@@ -16,7 +16,8 @@ type StartInput struct {
 
 // Start launches a new SSM tunnel for the given type+name. Postgres tunnels
 // also get an RDS IAM auth token written to .pgpass; if the tunnel is already
-// running, only the token is refreshed.
+// running, only the token is refreshed. MemoryDB tunnels read their host, port
+// and ACL user from the cluster's connection secret before launching.
 func Start(input StartInput) error {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -36,6 +37,17 @@ func Start(input StartInput) error {
 
 	if withToken {
 		iamUser, err = resolveIAMUser()
+		if err != nil {
+			return err
+		}
+	}
+
+	// A MemoryDB host, port and user come from its connection secret. Read it
+	// before launching anything, so a missing permission leaves nothing behind.
+	memoryDBUser := ""
+
+	if resolved.MemoryDB {
+		resolved, memoryDBUser, err = resolveMemoryDB(resolved)
 		if err != nil {
 			return err
 		}
@@ -109,6 +121,19 @@ func Start(input StartInput) error {
 	// is issued for *.serverless.<region>.cache.amazonaws.com, not localhost.
 	if resolved.Serverless {
 		log.Infof("  Connect : redis-cli -p %d --tls --insecure", localPort)
+	}
+
+	if resolved.MemoryDB {
+		if memoryDBUser != "" {
+			log.Infof("  User    : %s", memoryDBUser)
+		}
+
+		log.Infof("  Connect : %s", memoryDBConnectCommand(resolved, localPort, memoryDBUser))
+		// The cluster endpoint resolves to every node, so a connection can land
+		// on a replica, which redirects keyed commands unless READONLY was sent.
+		// -c cannot follow the redirect: it points to the node's own endpoint,
+		// which is not reachable from outside the VPC.
+		log.Infof("  Reads   : send READONLY first (a replica answers MOVED otherwise); -c does not work through the tunnel")
 	}
 
 	log.Infof("  Stop    : draft db:connect stop %s %s", input.DBType, input.Name)

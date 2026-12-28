@@ -45,15 +45,35 @@ type ConnTypeConfig struct {
 // ServiceConfig is a single instance entry inside a DB type.
 // LocalPorts maps environment name → local port, e.g. {"dev": 56000, "prod": 56011}.
 // Serverless marks a Redis instance as ElastiCache Serverless in every environment (only valid for redis).
+// MemoryDB marks a Redis instance as a MemoryDB cluster in every environment (only valid for redis):
+// its host, port and ACL user are read from its connection secret when the tunnel starts.
 type ServiceConfig struct {
 	Name       string         `yaml:"name"`
 	Serverless bool           `yaml:"serverless"`
+	MemoryDB   bool           `yaml:"memorydb"`
 	LocalPorts map[string]int `yaml:"local_ports"`
 }
 
 // isServerlessRedis reports whether the instance is an ElastiCache Serverless redis.
 func (s ServiceConfig) isServerlessRedis(dbType string) bool {
 	return dbType == "redis" && s.Serverless
+}
+
+// isMemoryDB reports whether the instance is a MemoryDB cluster.
+func (s ServiceConfig) isMemoryDB(dbType string) bool {
+	return dbType == "redis" && s.MemoryDB
+}
+
+// kind labels the instance in list: "serverless", "memorydb" or "-".
+func (s ServiceConfig) kind(dbType string) string {
+	switch {
+	case s.isServerlessRedis(dbType):
+		return "serverless"
+	case s.isMemoryDB(dbType):
+		return "memorydb"
+	default:
+		return "-"
+	}
 }
 
 // ResolvedConnection contains all values needed to open an SSM tunnel,
@@ -68,6 +88,11 @@ type ResolvedConnection struct {
 	RemotePort int
 	LocalPort  int
 	Serverless bool // true for ElastiCache Serverless redis instances (TLS required)
+	// MemoryDB is true for MemoryDB clusters (TLS and, unless open-access, an
+	// ACL user required). Host and RemotePort are only known once
+	// resolveMemoryDB has read Secret.
+	MemoryDB bool
+	Secret   string // MemoryDB connection secret, e.g. "memorydb-osb-validation-state-dev"
 }
 
 // RuntimeState holds the persisted state of active tunnels.

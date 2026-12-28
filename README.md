@@ -527,7 +527,7 @@ draft sentry:project:delete
 
 ### Database Tunnel Management
 
-Manage SSM port-forwarding tunnels to remote databases. Tunnels are opened via AWS Session Manager, connecting your local machine to RDS (Postgres), ElastiCache (Redis), or DocumentDB (MongoDB) instances in private subnets.
+Manage SSM port-forwarding tunnels to remote databases. Tunnels are opened via AWS Session Manager, connecting your local machine to RDS (Postgres), ElastiCache or MemoryDB (Redis), or DocumentDB (MongoDB) instances in private subnets.
 
 #### Prerequisites
 
@@ -553,16 +553,17 @@ draft db:connect list
 Displays a table of all connections that can be derived from the config file by combining every service with every environment:
 
 ```
-ENV   TYPE      NAME            SERVERLESS   HOST                                                      REMOTE PORT   LOCAL PORT
------------------------------------------------------------------------------------------------------------------------------------
-dev   mongo     main-dev        -            draftea-dev-maincluster.cluster-xxx.docdb.com             27017         56200
-dev   postgres  turbo-dev       -            turbo-dev.cluster-xxx.rds.amazonaws.com                   5432          56024
-prod  postgres  turbo-prod      -            turbo-prod.cluster-xxx.rds.amazonaws.com                  5432          56011
-dev   redis     api-cache-dev   yes          api-cache-dev-xxxxxx.serverless.use2.cache.amazonaws.com  6379          56150
+ENV   TYPE      NAME                       KIND         HOST                                                      REMOTE PORT   LOCAL PORT
+----------------------------------------------------------------------------------------------------------------------------------------------
+dev   mongo     main-dev                   -            draftea-dev-maincluster.cluster-xxx.docdb.com             27017         56200
+dev   postgres  turbo-dev                  -            turbo-dev.cluster-xxx.rds.amazonaws.com                   5432          56024
+prod  postgres  turbo-prod                 -            turbo-prod.cluster-xxx.rds.amazonaws.com                  5432          56011
+dev   redis     api-cache-dev              serverless   api-cache-dev-xxxxxx.serverless.use2.cache.amazonaws.com  6379          56150
+dev   redis     osb-validation-state-dev   memorydb     secret:memorydb-osb-validation-state-dev                  6379          56170
 ...
 ```
 
-The `SERVERLESS` column marks ElastiCache Serverless instances. Entries with an invalid config (for example a serverless instance in an environment without `cache_serverless`) are skipped with a warning.
+The `KIND` column marks ElastiCache Serverless (`serverless`) and MemoryDB (`memorydb`) instances. `list` does not call AWS, so for a MemoryDB instance `HOST` shows the secret the host is read from on `start`, and `REMOTE PORT` the default (`start` uses the secret's `PORT`). Entries with an invalid config (for example a serverless instance in an environment without `cache_serverless`) are skipped with a warning.
 
 #### Check Tunnel Status
 
@@ -602,6 +603,23 @@ The output of `aws ssm start-session` / `session-manager-plugin` is written to `
 ```
 
 `--insecure` is needed because the certificate is issued for `*.serverless.<region>.cache.amazonaws.com` while the client connects to `localhost`.
+
+**MemoryDB:** a Redis instance marked `memorydb` is a MemoryDB cluster created by the `infra-draftea/aws/memorydb` Terraform module. That module stores the connection of cluster `{service}-{env}` in the Secrets Manager secret `memorydb-{service}-{env}` (`ADDR`, `PORT`, `USER`, `PASS`). Before opening the tunnel, `start` reads that secret with the bastion profile and region and takes the host, port and ACL user from it (`PASS` is never read into draft). Then it prints the command to connect:
+
+```bash
+draft db:connect start redis osb-validation-state-dev
+  ...
+  Remote  : clustercfg.osb-validation-state-dev.xxxxxx.memorydb.us-east-2.amazonaws.com:6379
+  User    : osb-validation-state-dev
+  Connect : REDISCLI_AUTH="$(aws secretsmanager get-secret-value --profile draftea-dev --region us-east-2 --secret-id memorydb-osb-validation-state-dev --query SecretString --output text | jq -r .PASS)" redis-cli -p 56170 --tls --insecure --user osb-validation-state-dev
+  Reads   : send READONLY first (a replica answers MOVED otherwise); -c does not work through the tunnel
+```
+
+- The password is read from the secret by the command itself and passed to `redis-cli` in `REDISCLI_AUTH`, so it is never printed, written to disk or visible in the process arguments. The command needs `jq`.
+- TLS is mandatory; `--insecure` is needed for the same reason as with ElastiCache Serverless.
+- The cluster endpoint resolves to every node, so a connection can land on a replica. A replica answers `MOVED` to commands with a key unless `READONLY` was sent on that connection; type `READONLY` first in an interactive session. Reads from a replica can lag the primary slightly. Writes only work when the connection lands on the primary, and the connections of one tunnel tend to land on the same node (in a test in dev, all of them landed on the replica), so do not count on writes. `redis-cli -c` cannot follow the redirect because it points to the node's own endpoint, which is not reachable from outside the VPC.
+- A cluster without credentials (`acl_name: open-access`, empty `USER`) gets the same command as serverless: `redis-cli -p <port> --tls --insecure`.
+- Your AWS profile needs `secretsmanager:GetSecretValue` on the secret. If the secret cannot be read, `start` fails before opening anything.
 
 #### Flags
 
@@ -719,6 +737,11 @@ connections:
         serverless: true
         local_ports:                # only listed for the envs that have a port
           dev: 56160
+      - name: osb-validation-state
+        memorydb: true              # MemoryDB (redis only): host from its secret
+        local_ports:
+          dev: 56170
+          prod: 56171
 
   mongo:
     instances:
@@ -735,12 +758,15 @@ connections:
 | `postgres` | `proxy-{service}-{env}-iam.proxy-{clusters.rds}` (RDS Proxy with IAM auth) |
 | `redis` | `{service}-{env}.{clusters.cache}` |
 | `redis` (`serverless`) | `{service}-{env}-{clusters.cache_serverless}` (dash before the cluster id, not a dot) |
+| `redis` (`memorydb`) | not built: `ADDR` (and `PORT`) of the secret `memorydb-{service}-{env}`, read on `start` |
 | `mongo` | `draftea-{env}-maincluster.cluster-{clusters.docdb}` |
 
 **`serverless` flag:** optional bool, defaults to `false`. `serverless: true` applies to every environment the instance defines in `local_ports`; an environment without a local port is not listed. Serverless is never auto-detected, so you have to set it in the config.
 
 - A serverless instance requires `environments.<env>.clusters.cache_serverless`. If that field is missing, `start` fails with a clear error and `list` skips the entry with a warning.
 - `serverless` is only valid for `redis`. Setting it on a `postgres` or `mongo` instance is a validation error: `start` fails and `list` skips the entry with a warning.
+
+**`memorydb` flag:** optional bool, defaults to `false`, applies to every environment the instance defines in `local_ports`. It needs no `clusters` entry: the host and port come from the connection secret. Like `serverless`, it is only valid for `redis`, and an instance cannot set both; either mistake is a validation error.
 
 #### Runtime State
 

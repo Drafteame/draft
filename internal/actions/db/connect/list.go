@@ -21,7 +21,7 @@ func List() error {
 		dbType     string
 		name       string
 		host       string
-		serverless bool
+		kind       string
 		remotePort int
 		localPort  int
 	}
@@ -43,7 +43,7 @@ func List() error {
 					continue // env not defined for this service, skip
 				}
 
-				host, err := buildHost(dbType, &svc, env, envCfg.Clusters)
+				host, err := displayHost(dbType, &svc, env, envCfg.Clusters)
 				if err != nil {
 					log.Warnf("skipping %s/%s-%s: %s", dbType, svc.Name, env, err)
 					continue
@@ -54,7 +54,7 @@ func List() error {
 					dbType:     dbType,
 					name:       svc.Name + "-" + env,
 					host:       host,
-					serverless: svc.isServerlessRedis(dbType),
+					kind:       svc.kind(dbType),
 					remotePort: remotePort,
 					localPort:  localPort,
 				})
@@ -82,6 +82,7 @@ func List() error {
 	wEnv := len("ENV")
 	wType := len("TYPE")
 	wName := len("NAME")
+	wKind := len("KIND")
 	wHost := len("HOST")
 
 	for _, r := range rows {
@@ -97,6 +98,10 @@ func List() error {
 			wName = len(r.name)
 		}
 
+		if len(r.kind) > wKind {
+			wKind = len(r.kind)
+		}
+
 		if len(r.host) > wHost {
 			wHost = len(r.host)
 		}
@@ -105,22 +110,16 @@ func List() error {
 	wEnv += 2
 	wType += 2
 	wName += 2
+	wKind += 2
 	wHost += 2
 
-	const wServerless = len("SERVERLESS") + 2
-
 	fmt.Printf("%-*s %-*s %-*s %-*s %-*s %-13s %s\n",
-		wEnv, "ENV", wType, "TYPE", wName, "NAME", wServerless, "SERVERLESS", wHost, "HOST", "REMOTE PORT", "LOCAL PORT")
-	fmt.Println(strings.Repeat("-", wEnv+wType+wName+wServerless+wHost+27))
+		wEnv, "ENV", wType, "TYPE", wName, "NAME", wKind, "KIND", wHost, "HOST", "REMOTE PORT", "LOCAL PORT")
+	fmt.Println(strings.Repeat("-", wEnv+wType+wName+wKind+wHost+27))
 
 	for _, r := range rows {
-		serverless := "-"
-		if r.serverless {
-			serverless = "yes"
-		}
-
 		fmt.Printf("%-*s %-*s %-*s %-*s %-*s %-13d %d\n",
-			wEnv, r.env, wType, r.dbType, wName, r.name, wServerless, serverless, wHost, r.host, r.remotePort, r.localPort)
+			wEnv, r.env, wType, r.dbType, wName, r.name, wKind, r.kind, wHost, r.host, r.remotePort, r.localPort)
 	}
 
 	return nil

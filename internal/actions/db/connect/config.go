@@ -67,24 +67,38 @@ func (cfg ConnConfig) ResolveConnection(dbType, name string) (ResolvedConnection
 		return ResolvedConnection{}, fmt.Errorf("no local_port defined for env %q in service %q/%s", env, dbType, service)
 	}
 
-	host, err := buildHost(dbType, svc, env, envCfg.Clusters)
-	if err != nil {
+	if err := validateInstance(dbType, svc); err != nil {
 		return ResolvedConnection{}, err
 	}
 
-	remotePort := cfg.Defaults[dbType].RemotePort
-
-	return ResolvedConnection{
+	resolved := ResolvedConnection{
 		DBType:     dbType,
 		Name:       name,
 		Service:    service,
 		Env:        env,
 		Bastion:    envCfg.Bastion,
-		Host:       host,
-		RemotePort: remotePort,
+		RemotePort: cfg.Defaults[dbType].RemotePort,
 		LocalPort:  localPort,
 		Serverless: svc.isServerlessRedis(dbType),
-	}, nil
+	}
+
+	// A MemoryDB host is not derived from the config: Start reads it, with the
+	// port and the ACL user, from the connection secret (resolveMemoryDB).
+	if svc.isMemoryDB(dbType) {
+		resolved.MemoryDB = true
+		resolved.Secret = memoryDBSecretName(service, env)
+
+		return resolved, nil
+	}
+
+	host, err := buildHost(dbType, svc, env, envCfg.Clusters)
+	if err != nil {
+		return ResolvedConnection{}, err
+	}
+
+	resolved.Host = host
+
+	return resolved, nil
 }
 
 // splitServiceEnv splits "turbo-dev" → ("turbo", "dev") and "turbo-prod" → ("turbo", "prod").
@@ -107,17 +121,22 @@ func splitServiceEnv(name string) (service, env string, err error) {
 // Redis (serverless): {service}-{env}-{clusters.cache_serverless}
 // MongoDB           : draftea-{env}-maincluster.cluster-{clusters.docdb}
 //
-// The serverless flag is only valid for redis; setting it on any other type
-// is a configuration error.
+// MemoryDB instances have no host here: it is read from their connection
+// secret (see resolveMemoryDB), so asking for one is an error.
 func buildHost(dbType string, svc *ServiceConfig, env string, clusters ClustersConfig) (string, error) {
-	if dbType != "redis" && svc.Serverless {
-		return "", fmt.Errorf("%s service %q has serverless set, but serverless is only supported for redis", dbType, svc.Name)
+	if err := validateInstance(dbType, svc); err != nil {
+		return "", err
 	}
 
 	switch dbType {
 	case "postgres":
 		return fmt.Sprintf("proxy-%s-%s-iam.proxy-%s", svc.Name, env, clusters.RDS), nil
 	case "redis":
+		if svc.MemoryDB {
+			return "", fmt.Errorf("redis service %q is MemoryDB: its host is read from the secret %s",
+				svc.Name, memoryDBSecretName(svc.Name, env))
+		}
+
 		if !svc.Serverless {
 			return fmt.Sprintf("%s-%s.%s", svc.Name, env, clusters.Cache), nil
 		}
@@ -133,6 +152,38 @@ func buildHost(dbType string, svc *ServiceConfig, env string, clusters ClustersC
 	default:
 		return "", fmt.Errorf("unknown DB type: %s", dbType)
 	}
+}
+
+// validateInstance rejects instance flags that do not apply: serverless and
+// memorydb are only valid for redis, and an instance is one or the other.
+func validateInstance(dbType string, svc *ServiceConfig) error {
+	if dbType != "redis" && svc.Serverless {
+		return fmt.Errorf("%s service %q has serverless set, but serverless is only supported for redis", dbType, svc.Name)
+	}
+
+	if dbType != "redis" && svc.MemoryDB {
+		return fmt.Errorf("%s service %q has memorydb set, but memorydb is only supported for redis", dbType, svc.Name)
+	}
+
+	if svc.Serverless && svc.MemoryDB {
+		return fmt.Errorf("redis service %q has both serverless and memorydb set: use only one", svc.Name)
+	}
+
+	return nil
+}
+
+// displayHost is the host list shows. list does not call AWS, so for a
+// MemoryDB instance it shows the secret the host is read from on start.
+func displayHost(dbType string, svc *ServiceConfig, env string, clusters ClustersConfig) (string, error) {
+	if err := validateInstance(dbType, svc); err != nil {
+		return "", err
+	}
+
+	if svc.isMemoryDB(dbType) {
+		return "secret:" + memoryDBSecretName(svc.Name, env), nil
+	}
+
+	return buildHost(dbType, svc, env, clusters)
 }
 
 func findService(services []ServiceConfig, name string) *ServiceConfig {
